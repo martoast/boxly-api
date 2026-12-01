@@ -39,12 +39,30 @@ Artisan::command('inspire', function () {
 //     ->runInBackground();
 
 /*
- * Live Shopping upkeep. Both are no-ops when the feature is disabled.
+ * ONE PHP BOOT A MINUTE (Alex 2026-11-30: "we need to be efficient with the api and workers and things scheduled"). The
+ * per-minute jobs run INSIDE schedule:run (Schedule::call + Artisan::call), not as a new `php artisan` process each:
+ * before, every minute booted PHP four times (the campaigns loop, schedule:run, and these two as subprocesses), ~5,800
+ * boots a day on the 1 vCPU box that kept restarting. The supervisor loop now runs only schedule:run (supervisord.conf).
+ * A job's own output goes to stdout = the app log (schedule:run's output is piped there).
+ */
+$inProcess = function (string $command): Closure {
+    return function () use ($command) {
+        Artisan::call($command);
+        $out = trim(Artisan::output());
+        if ($out !== '') {
+            echo $out . PHP_EOL;
+        }
+    };
+};
+
+/*
+ * Live Shopping upkeep — skipped without even starting when the feature is off (the commands are no-ops then anyway).
  * reconcile — releases the one-active-session slot for sessions past the engine's deadline.
  * drain — dispatches processing for durable inbox receipts whose job never ran.
  */
-Schedule::command('boxly:live-shopping-reconcile')->everyMinute()->withoutOverlapping();
-Schedule::command('boxly:live-shopping-drain')->everyMinute()->withoutOverlapping();
+$liveShoppingOn = fn () => app(\App\Services\LiveShoppingEngine::class)->enabled();
+Schedule::call($inProcess('boxly:live-shopping-reconcile'))->name('boxly:live-shopping-reconcile')->everyMinute()->withoutOverlapping()->when($liveShoppingOn);
+Schedule::call($inProcess('boxly:live-shopping-drain'))->name('boxly:live-shopping-drain')->everyMinute()->withoutOverlapping()->when($liveShoppingOn);
 
 /*
  * AI search health (Alex 2026-11-09): every 6 hours one message to the live assistant; an email to services.assistant_health.email
@@ -52,5 +70,7 @@ Schedule::command('boxly:live-shopping-drain')->everyMinute()->withoutOverlappin
  */
 Schedule::command('boxly:assistant-health')->everySixHours()->withoutOverlapping();
 
-// Draft email campaigns with a scheduled time start sending then (2026-11-17)
-// boxly:campaigns-scheduled runs from the supervisor loop (supervisord.conf), not here: two runners could start one draft twice.
+// Draft email campaigns with a scheduled time start sending then (2026-11-17). SINGLE RUNNER: only here (the supervisor loop no
+// longer runs it beside schedule:run — two runners could start one draft twice), and withoutOverlapping keeps a slow minute
+// from starting it again. Its "[campaigns-scheduled] started …" lines still reach the app log.
+Schedule::call($inProcess('boxly:campaigns-scheduled'))->name('boxly:campaigns-scheduled')->everyMinute()->withoutOverlapping();
