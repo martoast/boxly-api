@@ -90,6 +90,15 @@ return [
      * she just hits "available" for normal items; she can override
      * for premium / discounted items.
      */
+    /*
+     * THE ORDER FLOW (Alex 2026-11-30). 'team' (default): the shopper builds the Boxly box in the AI search and sends it
+     * ("Solicitar cotización"); it becomes a purchase request for the personal-shopping team, who add the real shipping,
+     * taxes and commission and send the Stripe invoice (POST /admin/purchase-requests/{id}/quote). Nothing runs on its own
+     * after the send. 'automated': the flow built in Sep-Nov 2026, kept for coming back to: live store checkouts
+     * (CartQuotes) → verified totals → the Stripe invoice sent automatically.
+     */
+    'order_flow' => env('BOXLY_ORDER_FLOW', 'team') === 'automated' ? 'automated' : 'team',
+
     'commission' => [
         'default_percent' => env('BOXLY_COMMISSION_PERCENT', 15),
     ],

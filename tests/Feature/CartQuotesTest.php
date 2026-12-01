@@ -43,6 +43,8 @@ class CartQuotesTest extends LiveShoppingTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        // these tests are the AUTOMATED order flow (live store checkouts → auto invoice); the default is 'team' since 2026-11-30
+        config(['services.order_flow' => 'automated']);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_04_29_000007_add_team_to_users.php', '--force' => true]);
         Schema::create('purchase_requests', function (Blueprint $t) {
             $t->id();
@@ -245,6 +247,32 @@ class CartQuotesTest extends LiveShoppingTestCase
         $this->actingAs($u)->postJson('/cart/finalize')->assertStatus(201);
         $this->assertSame(['gap', 'nike'], StoreQuote::orderBy('store_id')->pluck('store_id')->all());
         Queue::assertPushed(QuoteStoreCartJob::class, fn ($job) => $job->connection === 'sync');
+    }
+
+    /** THE TEAM FLOW (default since 2026-11-30): sending the box makes the purchase request and nothing else runs — no
+     *  store quote, no engine job; the customer's "received" email goes out now and the app is told the flow. */
+    public function test_the_team_flow_creates_the_request_and_starts_no_quote(): void
+    {
+        config(['services.order_flow' => 'team']);
+        Queue::fake();
+        \Illuminate\Support\Facades\Mail::fake();
+        $u = $this->tester();
+        $this->add($u, 'nike', 'https://www.nike.com/t/a');
+        $this->add($u, 'gap', 'https://www.gap.com/p/c');
+        $this->actingAs($u)->getJson('/cart')->assertOk()->assertJsonPath('data.order_flow', 'team');
+        $r = $this->actingAs($u)->postJson('/cart/finalize')->assertStatus(201)->assertJsonPath('data.order_flow', 'team');
+        $pr = PurchaseRequest::find($r->json('data.purchase_request_id'));
+        $this->assertSame('pending_review', $pr->status);
+        $this->assertSame(0, StoreQuote::count(), 'no store is quoted');
+        Queue::assertNotPushed(QuoteStoreCartJob::class);
+    }
+
+    public function test_the_automated_flow_still_says_so(): void
+    {
+        Queue::fake();
+        $u = $this->tester();
+        $this->add($u, 'nike', 'https://www.nike.com/t/a');
+        $this->actingAs($u)->postJson('/cart/finalize')->assertStatus(201)->assertJsonPath('data.order_flow', 'automated');
     }
 
     /** A cart added gap, nike, gap: stores in the order of their first item, not by store id. */

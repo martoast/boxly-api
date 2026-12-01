@@ -276,8 +276,9 @@ class CartController extends Controller
                 'purchase_request_id' => $pr->id,
             ]);
 
-            // C5: each store's real checkout total, then the invoice goes out automatically.
-            $quoting = \App\Services\CartQuotes::configured();
+            // C5: each store's real checkout total, then the invoice goes out automatically — only in the AUTOMATED order
+            // flow. In the team flow (default since 2026-11-30) the request waits for the personal-shopping team.
+            $quoting = config('services.order_flow') === 'automated' && \App\Services\CartQuotes::configured();
             if ($quoting) {
                 \App\Services\CartQuotes::start($cart, $pr);
             }
@@ -305,11 +306,13 @@ class CartController extends Controller
 
         // While the agent quotes, the customer hears nothing yet: their one email comes when it is done —
         // the invoice with the real totals, or "received" when the team has to quote (CartQuotes::maybeInvoice).
+        // In the team flow: "received" now (it already says the team sends the final quote with shipping, taxes and fee).
         $this->intake->notifyCreated($pr, $user, customer: ! $quoting);
 
         return response()->json(['data' => [
             'purchase_request_id' => $pr->id,
             'request_number' => $pr->request_number,
+            'order_flow' => $quoting ? 'automated' : 'team',
             'cart' => $this->cartPayload($cart->fresh()),
         ]], 201);
     }
@@ -484,6 +487,7 @@ class CartController extends Controller
                 'sync_enabled' => \App\Services\CartSync::enabled(),
                 // false: an add waits in the Boxly cart (no live add); the store carts are built at Finalizar
                 'sync_on_add' => \App\Services\CartSync::syncOnAdd(),
+                'order_flow' => config('services.order_flow'),
                 'live_sessions' => [],
             ];
         }
@@ -527,6 +531,7 @@ class CartController extends Controller
             'sync_enabled' => \App\Services\CartSync::enabled(),
             // false: an add waits in the Boxly cart (no live add); the store carts are built at Finalizar
             'sync_on_add' => \App\Services\CartSync::syncOnAdd(),
+            'order_flow' => config('services.order_flow'),
             // C4 (watch in chat): the store browsers the agent is running for this cart right
             // now, so the chat can show them live (view-only ticket via /live-shopping/sessions/{id}/ticket).
             'live_sessions' => $this->liveSessions($cart),
