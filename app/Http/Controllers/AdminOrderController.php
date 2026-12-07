@@ -220,6 +220,79 @@ class AdminOrderController extends Controller
      *
      * NO GIA files at this step - those come at shipping time.
      */
+    /**
+     * UNDO A CONSOLIDATION BILLED BY MISTAKE (2026-12-07: Suite's box prep billed a $2,400 Small box to the wrong customer, order
+     * 26SGAQZH, and nothing in the API could take it back — cancel-invoice is the old quote flow, DELETE leaves the Stripe invoice
+     * payable). For an UNPAID consolidated order only: the Stripe invoice consolidation sent is voided (deleted when still a draft),
+     * the boxes it created are removed and the invoice / box fields cleared. Then, with delete=true and NO customer items (an order
+     * box prep created fresh), the order is deleted; otherwise it goes back to packages_complete with the customer's items kept.
+     * A paid order is refused. No email is sent (the team tells the customer).
+     */
+    public function cancelConsolidation(Request $request, Order $order)
+    {
+        $request->validate(['delete' => 'nullable|boolean']);
+        if ($order->paid_at || $order->status !== Order::STATUS_AWAITING_PAYMENT) {
+            return response()->json(['success' => false, 'message' => 'Only an unpaid awaiting_payment order can have its consolidation cancelled'], 422);
+        }
+        $stripe = app()->bound('boxly.stripe') ? app('boxly.stripe') : Cashier::stripe();
+        $voided = null;
+        if ($order->stripe_invoice_id) {
+            try {
+                $invoice = $stripe->invoices->retrieve($order->stripe_invoice_id);
+            } catch (\Exception $e) {
+                Log::error('cancel-consolidation: could not read the invoice', ['order_id' => $order->id, 'invoice' => $order->stripe_invoice_id, 'error' => $e->getMessage()]);
+                return response()->json(['success' => false, 'message' => 'Could not read the Stripe invoice; nothing was changed'], 502);
+            }
+            if ($invoice->status === 'paid') {
+                return response()->json(['success' => false, 'message' => 'The Stripe invoice is already paid; nothing was changed'], 422);
+            }
+            try {
+                if ($invoice->status === 'open') { $stripe->invoices->voidInvoice($invoice->id); }
+                elseif ($invoice->status === 'draft') { $stripe->invoices->delete($invoice->id); }
+                // void / uncollectible: nothing payable left
+            } catch (\Exception $e) {
+                Log::error('cancel-consolidation: could not void the invoice', ['order_id' => $order->id, 'invoice' => $invoice->id, 'error' => $e->getMessage()]);
+                return response()->json(['success' => false, 'message' => 'Could not void the Stripe invoice; nothing was changed'], 502);
+            }
+            $voided = $invoice->id;
+        }
+
+        $deleted = false;
+        DB::transaction(function () use ($request, $order, &$deleted) {
+            foreach ($order->boxes as $box) {
+                if ($box->gia_path) { $box->deleteGia(); }
+                $box->delete();
+            }
+            if ($request->boolean('delete') && ! $order->items()->exists()) {
+                $order->delete();
+                $deleted = true;
+                return;
+            }
+            $order->forceFill([
+                'stripe_invoice_id' => null,
+                'payment_link' => null,
+                'box_price' => null,
+                'box_size' => null,
+                'stripe_price_id' => null,
+                'stripe_product_id' => null,
+                'planned_ship_date' => null,
+                'status' => Order::STATUS_PACKAGES_COMPLETE,
+            ]);
+            $order->skipEmailNotifications = true;
+            $order->save();
+        });
+
+        Log::info('Consolidation cancelled', ['order_id' => $order->id, 'order_number' => $order->order_number, 'voided_invoice' => $voided, 'deleted' => $deleted, 'by' => $request->user()?->id]);
+
+        return response()->json([
+            'success' => true,
+            'message' => $deleted ? 'Consolidation cancelled and the order deleted' : 'Consolidation cancelled; the order is back to packages_complete',
+            'voided_invoice_id' => $voided,
+            'order_status' => $deleted ? 'deleted' : $order->status,
+            'order' => $deleted ? null : $order->fresh(['boxes']),
+        ]);
+    }
+
     public function consolidateOrder(Request $request, Order $order)
     {
         $request->validate([

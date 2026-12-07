@@ -508,6 +508,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::post('/{order}/cancel-quote', [AdminQuoteController::class, 'cancelInvoice']);
 
             Route::post('/{order}/consolidate', [AdminOrderController::class, 'consolidateOrder']);
+            Route::post('/{order}/cancel-consolidation', [AdminOrderController::class, 'cancelConsolidation']);
             // Operations Board reschedule — set/clear ship date on a consolidated order
             Route::post('/{order}/ship-date', [OperationsBoardController::class, 'updateShipDate']);
             Route::post('/{order}/mark-consolidation-paid', [AdminOrderController::class, 'markConsolidationPaid']);
