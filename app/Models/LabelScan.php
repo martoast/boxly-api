@@ -8,6 +8,9 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /** A package that arrived at the warehouse, read off its label photo. See the create_label_scans migration. */
 class LabelScan extends Model
 {
+    /** A person said at the scanner whose package this is NOT (2026-12-08): reason → match_status. Never in arrivals. */
+    const DISMISSED = ['not_customer' => 'not_customer', 'return' => 'return', 'staff' => 'staff_ok'];
+
     protected $fillable = [
         'location',
         'batch',

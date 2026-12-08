@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\LabelScan;
 use App\Models\User;
+use App\Services\CustomerNameMatch;
 use App\Services\LabelScanMatcher;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -235,7 +236,10 @@ class AdminLabelScanController extends Controller
             'location'        => 'sometimes|in:' . implode(',', User::LOCATIONS),
             'whole_batch'     => 'sometimes|boolean',
             'user_id'         => 'sometimes|nullable|integer|exists:users,id',
+            'dismiss'         => 'sometimes|in:' . implode(',', array_keys(LabelScan::DISMISSED)),
         ]);
+        $dismiss = $validated['dismiss'] ?? null;
+        unset($validated['dismiss']);
 
         // Only an admin moves scans between warehouses: an employee's scans are always their own warehouse.
         $location = $validated['location'] ?? null;
@@ -267,6 +271,12 @@ class AdminLabelScanController extends Controller
             $validated['user_id'] = $match['user_id'];
             $validated['match_status'] = $match['status'];
         }
+        // NOT A CUSTOMER'S PACKAGE, said by a person at the scanner (not a customer / a return / staff): nobody, never asked about again
+        if ($dismiss) {
+            $validated['user_id'] = null;
+            $validated['match_status'] = LabelScan::DISMISSED[$dismiss];
+            $validated['needs_check'] = false;
+        }
         // A HELD ROW CLEARED BY A PERSON (needs_check true -> false) records when: /label-scans/arrivals returns it in that window too
         if ($labelScan->needs_check && array_key_exists('needs_check', $validated) && $validated['needs_check'] === false) {
             $validated['cleared_at'] = now();
@@ -276,6 +286,54 @@ class AdminLabelScanController extends Controller
         }
 
         return response()->json(['success' => true, 'data' => $labelScan->fresh()->load('creator:id,name'), 'moved' => $moved]);
+    }
+
+    /**
+     * WHO COULD THIS BE? (2026-12-08, Alex: fix a doubtful scan at the scanner while the box is in hand.) POST
+     * /admin|employee/label-scans/{id}/candidates {q?}. Without q: the customers the label's name could be — the strict rule (the
+     * one box prep uses) first, then the loose one, then first name + one more word. With q: a search by name, phone digits (4+)
+     * or email. Each: {id, name, city, phone_last4, why} — never the full phone or email (warehouse staff use this). Never a
+     * pick: a person taps one, which is PUT {user_id} (match_status 'manual').
+     */
+    public function candidates(Request $request, LabelScan $labelScan)
+    {
+        $this->ensureSameWarehouse($request, $labelScan);
+        $q = trim((string) ($request->validate(['q' => 'nullable|string|max:100'])['q'] ?? ''));
+        $customers = User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name', 'phone', 'email', 'municipio', 'estado']);
+        $found = [];
+        $add = function ($users, string $why) use (&$found) {
+            foreach ($users as $u) $found[$u->id] ??= ['id' => $u->id, 'name' => $u->name, 'city' => $u->municipio ?: $u->estado,
+                'phone_last4' => substr(preg_replace('/\D+/', '', (string) $u->phone), -4) ?: null, 'why' => $why];
+        };
+        if ($q !== '') {
+            $digits = preg_replace('/\D+/', '', $q);
+            $words = preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii($q)), -1, PREG_SPLIT_NO_EMPTY);
+            $add($customers->filter(function ($u) use ($q, $digits, $words) {
+                if (str_contains($q, '@')) return str_contains(strtolower((string) $u->email), strtolower($q));
+                if (strlen($digits) >= 4 && strlen($digits) === strlen(preg_replace('/[\s()+-]+/', '', $q))) return str_contains(preg_replace('/\D+/', '', (string) $u->phone), $digits);
+                $have = preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
+                foreach ($words as $w) {
+                    $hit = false;
+                    foreach ($have as $h) if (str_starts_with($h, $w) || (strlen($w) >= 4 && CustomerNameMatch::wordMatches($w, [$h], ''))) { $hit = true; break; }
+                    if (! $hit) return false;
+                }
+                return (bool) $words;
+            }), 'search');
+        } else {
+            $name = CustomerNameMatch::stripLabelPrefix($labelScan->recipient_name);
+            if ($labelScan->user_id) $add($customers->where('id', $labelScan->user_id), 'current');
+            if ($name !== '') {
+                $add($customers->filter(fn ($u) => CustomerNameMatch::expectMatches($u, ['name' => $name])), 'name');
+                $add($customers->filter(fn ($u) => CustomerNameMatch::looseMatches($u, $name)), 'name_order');
+                $w = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii($name)), -1, PREG_SPLIT_NO_EMPTY), fn ($x) => strlen($x) > 2 && $x !== 'boxly'));
+                if (count($w) >= 2) $add($customers->filter(function ($u) use ($w) {
+                    $h = preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
+                    return $h && CustomerNameMatch::wordMatches($w[0], [$h[0]], '') && count(array_filter(array_slice($w, 1), fn ($x) => CustomerNameMatch::wordMatches($x, $h, ''))) >= 1;
+                }), 'partial');
+            }
+        }
+
+        return response()->json(['success' => true, 'data' => array_slice(array_values($found), 0, 8)]);
     }
 
     /** Delete one package row (its photo stays in storage: another row from the same photo may use it). */
@@ -330,6 +388,7 @@ class AdminLabelScanController extends Controller
         $unmatched = [];
         $held = [];
         foreach ($rows as $r) {
+            if (in_array($r->match_status, LabelScan::DISMISSED, true)) continue; // a person said: not a customer's package
             if ($r->needs_check) {
                 $held[] = $scan($r) + ['recipient_name' => $r->recipient_name, 'user_id' => $r->user_id];
                 continue;

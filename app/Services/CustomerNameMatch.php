@@ -53,6 +53,32 @@ class CustomerNameMatch
         return $missed === [count($want) - 1] && count($want) >= 3 && count($covered) === count($named);
     }
 
+    /** A label's own prefix off the name: BOXLY (and its misreads Boky / Body / B0xly), FGM / FMG. */
+    public static function stripLabelPrefix(?string $name): string
+    {
+        return trim(preg_replace('/^\W*(b[o0]x[l1i]y|b[o0]ky|b[o0]dy|fgm|fmg)\b/i', '', (string) $name));
+    }
+
+    /**
+     * Could this be the customer, by name alone, without the first-name rule? Every written word (3+ letters) is one of their
+     * name words or two of them run together; at least two words. For LABELS a second such customer means "ask", never a pick
+     * (2026-12-08 benchmark: "Fernando Garcia" passes the strict rule for Fernando Antonio Guevara Garcia only, but José Fernando
+     * García Menéndez is the likelier person).
+     */
+    public static function looseMatches(User $customer, string $name): bool
+    {
+        $words = fn ($s) => preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $s)), -1, PREG_SPLIT_NO_EMPTY);
+        $want = array_values(array_filter($words(self::stripLabelPrefix($name)), fn ($w) => strlen($w) > 2 && ! in_array($w, ['boxly', 'del', 'las', 'los'], true)));
+        $have = $words($customer->name);
+        if (count($want) < 2 || ! $have) return false;
+        $pairs = [];
+        for ($i = 0; $i + 1 < count($have); $i++) $pairs[] = $have[$i] . $have[$i + 1];
+        foreach ($want as $w) {
+            if (! self::wordMatches($w, array_merge($have, $pairs), '')) return false;
+        }
+        return true;
+    }
+
     /** One written word against the customer's words (and the email's local part): sound-folded, a near-typo allowed. */
     public static function wordMatches(string $w, array $have, string $email): bool
     {
