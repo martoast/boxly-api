@@ -546,6 +546,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
 
         // Box prep in one shot (2026-12-08): one idempotent call per customer — order choice, arrived, boxes, invoice (AdminBoxPrepController)
         Route::post('/box-prep/bill', [\App\Http\Controllers\AdminBoxPrepController::class, 'bill']);
+        Route::post('/customers/match', [\App\Http\Controllers\AdminCustomerMatchController::class, 'match']);
 
         Route::prefix('expenses')->group(function () {
             Route::get('/', [AdminBusinessExpenseController::class, 'index']);

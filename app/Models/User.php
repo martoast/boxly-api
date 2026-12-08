@@ -295,6 +295,12 @@ class User extends Authenticatable
     /**
      * Get the user's full address as array
      */
+    /** Phones are stored in E.164 (2026-12-08: a 10-digit MX number silently blocked arrival WhatsApps): +52XXXXXXXXXX. */
+    public function setPhoneAttribute($value): void
+    {
+        $this->attributes['phone'] = \App\Services\CustomerNameMatch::normalizePhone($value);
+    }
+
     public function getAddressAttribute(): array
     {
         return [
