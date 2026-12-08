@@ -17,9 +17,10 @@ class CustomerNameMatch
      * "María Sánchez López" = Maria Lopez whose email holds "sanchezlopez"):
      *  - the same phone (last 10 digits) or email matches at once;
      *  - by name: the FIRST written word must be the customer's first name (Alma never passes for Paulette/Polet), and every written
-     *    word must be a customer name word, two of them run together ("mataflores"), or part of the email's local part — compared
+     *    word must be a customer name word, two or three of them run together ("mataflores", "delacruz"), or part of the email's local part — compared
      *    after Spanish sound folding (ll/y, v/b, silent h, z/s/c, qu/k, x/j, au/o, doubled letters) and allowing a near-typo
-     *    (edit distance up to 25% on words of 4+ letters).
+     *    (up to 25% typos on words of 4+ letters, a swap counting once, same first letter); one extra last word (an unsaved
+     *    second surname) only when the whole saved name was written.
      */
     public static function expectMatches(User $customer, array $expect): bool
     {
@@ -34,15 +35,22 @@ class CustomerNameMatch
         $email = preg_replace('/[^a-z]+/', '', strtolower(\Illuminate\Support\Str::ascii(strstr((string) $customer->email, '@', true) ?: '')));
         $pairs = [];
         for ($i = 0; $i + 1 < count($have); $i++) $pairs[] = $have[$i] . $have[$i + 1];
+        for ($i = 0; $i + 2 < count($have); $i++) $pairs[] = $have[$i] . $have[$i + 1] . $have[$i + 2]; // "Delacruz" = de la Cruz
         // …and never the other gender's name: María / Mario, Daniela / Danielo differ only by the last vowel a/o — two people
         $fa = self::fold($want[0]); $fb = self::fold($have[0]);
         if (strlen($fa) === strlen($fb) && substr($fa, 0, -1) === substr($fb, 0, -1) && $fa !== $fb && in_array(substr($fa, -1) . substr($fb, -1), ['ao', 'oa'], true)) return false;
         $first = self::wordMatches($want[0], [$have[0]], '');
         if (! $first) return false;
-        foreach ($want as $w) {
-            if (! self::wordMatches($w, array_merge($have, $pairs), $email)) return false;
+        $missed = [];
+        foreach ($want as $i => $w) {
+            if (! self::wordMatches($w, array_merge($have, $pairs), $email)) $missed[] = $i;
         }
-        return true;
+        if (! $missed) return true;
+        // one extra LAST word (a second surname the profile never saved: "María del Rocío Campos" = Maria del Rocío), only when every
+        // name word of the customer was written — the written name holds the whole saved name and a bit more
+        $named = array_values(array_filter($have, fn ($h) => strlen($h) > 2 && ! in_array($h, ['del', 'las', 'los'], true)));
+        $covered = array_filter($named, fn ($h) => array_filter($want, fn ($w) => self::wordMatches($w, [$h], '')));
+        return $missed === [count($want) - 1] && count($want) >= 3 && count($covered) === count($named);
     }
 
     /** One written word against the customer's words (and the email's local part): sound-folded, a near-typo allowed. */
@@ -52,11 +60,31 @@ class CustomerNameMatch
         foreach ($have as $h) {
             $fh = self::fold($h);
             if ($fw === $fh) return true;
-            $len = max(strlen($fw), strlen($fh));
-            if (min(strlen($fw), strlen($fh)) >= 4 && levenshtein($fw, $fh) <= floor($len * 0.25)) return true;
+            // a typo starts with the right letter: Ernandez is Hernández, never Fernández (different surnames often differ only there)
+            if ($fw === '' || $fh === '' || $fw[0] !== $fh[0]) continue;
+            // compared folded and as written, so a slip inside a folded pair still counts ("Mlilan" = Millan); a swap is one typo ("Morneo")
+            foreach ([[$fw, $fh], [$w, $h]] as [$a, $b]) {
+                if (min(strlen($a), strlen($b)) >= 4 && self::typos($a, $b) <= floor(max(strlen($a), strlen($b)) * 0.25)) return true;
+            }
         }
         // a word of 4+ letters inside the email's local part ("sanchez" in sanchezlopez@…), folded or not
         return strlen($w) >= 4 && $email !== '' && (str_contains($email, $w) || str_contains(self::fold($email), $fw));
+    }
+
+    /** Edit distance where two neighbour letters swapped count once (optimal string alignment). */
+    public static function typos(string $a, string $b): int
+    {
+        $n = strlen($a); $m = strlen($b); $d = [];
+        for ($i = 0; $i <= $n; $i++) $d[$i][0] = $i;
+        for ($j = 0; $j <= $m; $j++) $d[0][$j] = $j;
+        for ($i = 1; $i <= $n; $i++) {
+            for ($j = 1; $j <= $m; $j++) {
+                $cost = $a[$i - 1] === $b[$j - 1] ? 0 : 1;
+                $d[$i][$j] = min($d[$i - 1][$j] + 1, $d[$i][$j - 1] + 1, $d[$i - 1][$j - 1] + $cost);
+                if ($i > 1 && $j > 1 && $a[$i - 1] === $b[$j - 2] && $a[$i - 2] === $b[$j - 1]) $d[$i][$j] = min($d[$i][$j], $d[$i - 2][$j - 2] + 1);
+            }
+        }
+        return $d[$n][$m];
     }
 
     /** Spanish sound-alikes made equal: ll→y, v→b, silent h, z / soft c → s, qu / hard c → k, x → j, au → o, doubled letters once. */

@@ -67,4 +67,25 @@ class CustomerMatchTest extends LiveShoppingTestCase
         $this->artisan('boxly:normalize-phones', ['--apply' => true])->assertSuccessful();
         $this->assertSame('+526641234567', DB::table('users')->where('id', $u->id)->value('phone'));
     }
+
+    /** Suite's real corpus (Henry 2026-12-08): written → saved name. Misspellings pass; a different person never does. */
+    public function test_the_written_name_rule_on_real_shapes(): void
+    {
+        $cases = [
+            ['Jimena de la Crus', 'Ximena de la Cruz Jáuregui', true], ['Ximena Delacruz', 'Ximena de la Cruz Jáuregui', true],
+            ['Marta Plasensia', 'Martha Plascencia Canela', true], ['Emanuel Cervates', 'Emmanuel Cervantes', true],
+            ['Gustabo Milan', 'Gustavo Millan Gonzalez', true], ['Gustavo Mlilan', 'Gustavo Millan Gonzalez', true],
+            ['Nahomi Morneo', 'Naomi Moreno', true], ['Guiyermo Ibara', 'Guillermo Ibarra', true],
+            ['Carla Sofia Kintero', 'Karla Sofía Quintero', true], ['Karla Quintero', 'Karla Sofía Quintero', true],
+            ['María del Rocío Campos', 'Maria del Rocío', true], ['BOXLY Fabiola Perez', 'Fabiola Pérez', true],
+            ['Paulette Mataflores', 'Polet Mata Flores', true], ['Llesenia Belasquez', 'Yesenia Velázquez', true],
+            ['Ana Ruiz', 'Ana Ríos', false], ['Jose Luis Ernandez', 'José Luis Fernández', false],
+            ['Sofía Quintero', 'Karla Sofía Quintero', false], ['Lupita Ley', 'Guadalupe Ley Velasco', false],
+            ['Maria Lopez', 'Mario Lopez', false], ['Alma Castro', 'Polet Mata Flores', false],
+            ['Ana Ríos Campos', 'Ana Ruiz', false], ['Polet Mata Ruiz', 'Polet Mata Flores', false],
+        ];
+        foreach ($cases as [$written, $saved, $same]) {
+            $this->assertSame($same, CustomerNameMatch::expectMatches(new User(['name' => $saved, 'email' => 'x@y.com']), ['name' => $written]), "{$written} → {$saved}");
+        }
+    }
 }
