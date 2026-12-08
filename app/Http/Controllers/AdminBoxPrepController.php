@@ -8,6 +8,7 @@ use App\Models\Order;
 use App\Models\User;
 use App\Services\BoxInvoicer;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -81,8 +82,8 @@ class AdminBoxPrepController extends Controller
 
         $plan = $this->plan($customer, $data);
         if (isset($plan['refusal'])) {
-            [$code, $msg] = $plan['refusal'];
-            return $this->refuse(422, $code, $msg);
+            [$code, $msg, $info] = $plan['refusal'] + [2 => null];
+            return $this->refuse(422, $code, $msg, $info);
         }
 
         $stripe = BoxInvoicer::stripe();
@@ -119,6 +120,11 @@ class AdminBoxPrepController extends Controller
         $paymentMethod = $data['payment_method'] ?? 'stripe';
         $notify = $request->has('notify') ? $request->boolean('notify') : true;
         $invoiceId = null;
+        // Only a success is stored under the key (refusals and failures never are, so a retry after a fix runs for real). A handled
+        // failure voids the invoice Stripe made; Stripe would replay that voided invoice for the same idempotency key for 24 h, so
+        // each handled failure moves the retry onto a new Stripe key. A crash (nothing voided) keeps the key and resumes the draft.
+        $attemptKey = "boxprep-attempt:{$key}";
+        $attempt = (int) Cache::get($attemptKey, 0);
         DB::beginTransaction();
         try {
             // re-read under a lock: two runs for one customer never interleave
@@ -152,7 +158,7 @@ class AdminBoxPrepController extends Controller
             if (! $notify) $target->skipShipDateEmail = true;
             $invoicer->applyBoxes($target, $priced, $data['ship_date']);
             if ($paymentMethod === 'stripe') {
-                [$invoiceId, $link] = $invoicer->sendInvoice($target, $priced, $stripe, "boxprep:{$key}");
+                [$invoiceId, $link] = $invoicer->sendInvoice($target, $priced, $stripe, "boxprep:{$key}" . ($attempt ? ":r{$attempt}" : ''));
                 $target->stripe_invoice_id = $invoiceId;
                 $target->payment_link = $link;
                 $target->skipEmailNotifications = true;
@@ -178,6 +184,7 @@ class AdminBoxPrepController extends Controller
             DB::commit();
         } catch (\Throwable $e) {
             DB::rollBack();
+            Cache::put($attemptKey, $attempt + 1, now()->addDays(2));
             if ($invoiceId) {
                 try { $invoicer->voidUnpaid($invoiceId, $stripe); } catch (\Throwable $ignored) {}
             }
@@ -207,7 +214,8 @@ class AdminBoxPrepController extends Controller
         }
 
         if ($unpaid && ! ($data['replace_invoice'] ?? false)) {
-            return ['refusal' => ['open_invoice_exists', "Customer already has an unpaid invoice on order {$unpaid->order_number}. Send replace_invoice=true to void it and bill again."]];
+            return ['refusal' => ['open_invoice_exists', "Customer already has an unpaid invoice on order {$unpaid->order_number}. Send replace_invoice=true to void it and bill again.",
+                ['order_id' => $unpaid->id, 'order_number' => $unpaid->order_number, 'invoice_id' => $unpaid->stripe_invoice_id, 'payment_link' => $unpaid->payment_link]]];
         }
         if ($unpaid) {
             $orders = [$unpaid];
@@ -218,7 +226,8 @@ class AdminBoxPrepController extends Controller
         }
         foreach ($orders as $o) {
             if ($o->deposit_paid_at || (float) ($o->amount_paid ?? 0) > 0) {
-                return ['refusal' => ['deposit_paid', "Order {$o->order_number} has a paid deposit; billing the box again would charge twice. A person must decide."]];
+                return ['refusal' => ['deposit_paid', "Order {$o->order_number} has a paid deposit; billing the box again would charge twice. A person must decide.",
+                    ['order_id' => $o->id, 'order_number' => $o->order_number]]];
             }
         }
 
@@ -251,8 +260,9 @@ class AdminBoxPrepController extends Controller
         return $line ?: null;
     }
 
-    private function refuse(int $status, string $code, string $message)
+    /** A refusal: {success:false, code, message} plus `data` (the blocking order) when there is one. */
+    private function refuse(int $status, string $code, string $message, ?array $data = null)
     {
-        return response()->json(['success' => false, 'code' => $code, 'message' => $message], $status);
+        return response()->json(['success' => false, 'code' => $code, 'message' => $message] + ($data ? ['data' => $data] : []), $status);
     }
 }

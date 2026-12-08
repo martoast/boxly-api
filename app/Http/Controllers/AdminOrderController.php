@@ -259,6 +259,8 @@ class AdminOrderController extends Controller
 
         $deleted = false;
         DB::transaction(function () use ($request, $order, &$deleted) {
+            // a cancelled bill frees its box-prep idempotency key: billing again (fixed) must run for real, not replay the voided result
+            \App\Models\BoxPrepBill::where('order_id', $order->id)->delete();
             foreach ($order->boxes as $box) {
                 if ($box->gia_path) { $box->deleteGia(); }
                 $box->delete();

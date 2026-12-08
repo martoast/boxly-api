@@ -153,7 +153,8 @@ class BoxPrepBillTest extends LiveShoppingTestCase
     {
         $polet = $this->customer();
         $o = $this->order($polet, 'awaiting_payment', ['stripe_invoice_id' => 'in_old', 'box_price' => 2400], items: 1, arrived: true);
-        $this->bill($this->admin(), $polet)->assertStatus(422)->assertJsonPath('code', 'open_invoice_exists');
+        $this->bill($this->admin(), $polet)->assertStatus(422)->assertJsonPath('code', 'open_invoice_exists')
+            ->assertJsonPath('data.order_number', $o->order_number)->assertJsonPath('data.order_id', $o->id)->assertJsonPath('data.invoice_id', 'in_old');
         $this->bill($this->admin(), $polet, ['replace_invoice' => true, 'idempotency_key' => 'k2'])->assertOk()->assertJsonPath('order', 'replace_invoice');
         $this->assertContains('void in_old', $this->calls);
         $this->assertNotSame('in_old', $o->fresh()->stripe_invoice_id);
@@ -163,11 +164,14 @@ class BoxPrepBillTest extends LiveShoppingTestCase
     {
         $dep = $this->customer(['name' => 'Polet Mata Flores']);
         $this->order($dep, 'packages_complete', ['deposit_paid_at' => now(), 'amount_paid' => 1200], items: 1, arrived: true);
-        $this->bill($this->admin(), $dep)->assertStatus(422)->assertJsonPath('code', 'deposit_paid');
+        $this->bill($this->admin(), $dep)->assertStatus(422)->assertJsonPath('code', 'deposit_paid')->assertJsonStructure(['data' => ['order_id', 'order_number']]);
 
         $noAddr = $this->customer(['street' => null, 'exterior_number' => null, 'colonia' => null, 'municipio' => null, 'estado' => null, 'postal_code' => null]);
         $this->bill($this->admin(), $noAddr, ['idempotency_key' => 'k3', 'dry_run' => true])->assertStatus(422)->assertJsonPath('code', 'no_shipping_address');
-        $this->bill($this->admin(), $noAddr, ['idempotency_key' => 'k4', 'delivery_address' => ['full_address' => 'Calle 5, Rosarito']])->assertOk()->assertJsonPath('jesus.address', 'Calle 5, Rosarito');
+        // a refusal is never stored under the key: the same key, once the address is given, bills for real
+        $this->bill($this->admin(), $noAddr, ['idempotency_key' => 'k4'])->assertStatus(422)->assertJsonPath('code', 'no_shipping_address');
+        $this->bill($this->admin(), $noAddr, ['idempotency_key' => 'k4', 'delivery_address' => ['full_address' => 'Calle 5, Rosarito']])->assertOk()
+            ->assertJsonPath('jesus.address', 'Calle 5, Rosarito')->assertJsonPath('idempotent_replay', false);
     }
 
     public function test_dry_run_writes_nothing_and_bills_nothing(): void
@@ -196,7 +200,11 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->assertSame(0, BoxPrepBill::count());
         $this->assertTrue(collect($this->calls)->contains(fn ($c) => str_starts_with($c, 'void in_new')), 'the half-made invoice is voided');
         $this->failSend = false;
-        $this->bill($this->admin(), $polet)->assertOk(); // a clean retry with the same key works
+        $this->bill($this->admin(), $polet)->assertOk()->assertJsonPath('idempotent_replay', false); // a clean retry with the same key works…
+        // …on a NEW Stripe key: the first one would replay the invoice that was just voided
+        $creates = array_values(array_filter($this->calls, fn ($c) => str_starts_with($c, 'invoice create')));
+        $this->assertStringEndsWith(":invoice", $creates[0]);
+        $this->assertStringEndsWith(":r1:invoice", $creates[1]);
     }
 
     public function test_admin_only_and_expect_required(): void

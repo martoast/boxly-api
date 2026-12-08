@@ -22,6 +22,8 @@ class CancelConsolidationTest extends LiveShoppingTestCase
     {
         parent::setUp();
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_04_29_000007_add_team_to_users.php', '--force' => true]);
+        Schema::dropIfExists('box_prep_bills');
+        $this->artisan('migrate', ['--path' => 'database/migrations/2026_12_08_000000_create_box_prep_bills_table.php', '--force' => true]);
         Schema::dropIfExists('order_boxes');
         Schema::dropIfExists('order_items');
         Schema::dropIfExists('orders');
@@ -63,8 +65,10 @@ class CancelConsolidationTest extends LiveShoppingTestCase
     {
         $admin = User::factory()->createQuietly(['role' => 'admin']);
         $order = $this->consolidated(User::factory()->createQuietly());
+        \App\Models\BoxPrepBill::create(['idempotency_key' => 'suite-k', 'customer_id' => $order->user_id, 'order_id' => $order->id, 'response' => ['success' => true]]);
         $this->actingAs($admin)->postJson("/admin/orders/{$order->id}/cancel-consolidation", ['delete' => true])
             ->assertOk()->assertJsonPath('voided_invoice_id', 'in_wrong')->assertJsonPath('order_status', 'deleted');
+        $this->assertSame(0, \App\Models\BoxPrepBill::count(), 'the key is free again: a corrected re-bill runs for real');
         $this->assertSame(['retrieve in_wrong', 'void in_wrong'], $this->stripeCalls, 'the open invoice is voided');
         $this->assertNull(Order::find($order->id), 'the order box prep created is gone');
         $this->assertSame(0, OrderBox::where('order_id', $order->id)->count());
