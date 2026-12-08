@@ -327,208 +327,85 @@ class AdminOrderController extends Controller
             ], 400);
         }
 
-        DB::beginTransaction();
+        $user = $order->user;
+        $stripe = \App\Services\BoxInvoicer::stripe();
+        $invoicer = new \App\Services\BoxInvoicer();
 
-        try {
-            $user = $order->user;
-            $stripe = Cashier::stripe();
-
-            // If re-consolidating an order that already has a Stripe invoice (regenerating the
-            // charge or switching to bank transfer), cancel the previous unpaid invoice so the
-            // customer isn't left with two. Best-effort — never block re-consolidation on this.
-            if ($order->stripe_invoice_id) {
-                try {
-                    $existingInvoice = $stripe->invoices->retrieve($order->stripe_invoice_id);
-                    if ($existingInvoice->status === 'open') {
-                        $stripe->invoices->voidInvoice($order->stripe_invoice_id);
-                    } elseif ($existingInvoice->status === 'draft') {
-                        $stripe->invoices->delete($order->stripe_invoice_id);
-                    }
-                } catch (\Exception $e) {
-                    \Log::warning("Could not void previous invoice {$order->stripe_invoice_id}: {$e->getMessage()}");
-                }
-            }
-
-            // 1. Fetch all box details from Stripe and calculate totals
-            $boxEntries = [];
-            $totalBoxPrice = 0;
-            $currency = 'mxn';
-
-            foreach ($request->boxes as $boxInput) {
-                try {
-                    $stripePrice = $stripe->prices->retrieve($boxInput['stripe_price_id'], [
-                        'expand' => ['product']
-                    ]);
-                } catch (\Exception $e) {
-                    DB::rollBack();
-                    return response()->json([
-                        'success' => false,
-                        'message' => "Invalid Stripe Price ID: {$boxInput['stripe_price_id']}"
-                    ], 422);
-                }
-
-                $quantity = $boxInput['quantity'] ?? 1;
-                // Manual per-box override (e.g. a reduced-size box) falls back
-                // to the Stripe product's list price when not provided.
-                $boxPrice = isset($boxInput['price'])
-                    ? (float) $boxInput['price']
-                    : $stripePrice->unit_amount / 100;
-                $boxName = $stripePrice->product->name;
-                $boxSize = $stripePrice->product->metadata->type ?? null;
-                $currency = strtolower($stripePrice->currency);
-
-                $boxEntries[] = [
-                    'stripe_price_id' => $stripePrice->id,
-                    'stripe_product_id' => $stripePrice->product->id,
-                    'box_size' => $boxSize,
-                    'box_name' => $boxName,
-                    'box_price' => $boxPrice,
-                    'currency' => $currency,
-                    'quantity' => $quantity,
-                    'length' => $boxInput['length'] ?? null,
-                    'width' => $boxInput['width'] ?? null,
-                    'height' => $boxInput['height'] ?? null,
-                    'weight' => $boxInput['weight'] ?? null,
-                ];
-
-                $totalBoxPrice += ($boxPrice * $quantity);
-            }
-
-            $boxCount = count($boxEntries);
-            $stripeInvoiceId = null;
-            $paymentLink = null;
-
-            // 2. Create Stripe Invoice OR skip for manual transfer
-            if ($paymentMethod === 'stripe') {
-                // Create Stripe Customer if needed
-                if (!$user->stripe_id) {
-                    $user->createAsStripeCustomer();
-                }
-
-                $invoiceDescription = $boxCount > 1
-                    ? "Box Payment for Order {$order->order_number} - {$boxCount} boxes"
-                    : "Box Payment for Order {$order->order_number}";
-
-                $stripeInvoice = $stripe->invoices->create([
-                    'customer' => $user->stripe_id,
-                    'currency' => $currency,
-                    'collection_method' => 'send_invoice',
-                    'days_until_due' => 3,
-                    'description' => $invoiceDescription,
-                    'metadata' => [
-                        'type' => 'box_payment',
-                        'order_type' => $order->order_type ?? 'shipping',
-                        'order_id' => (string) $order->id,
-                        'order_number' => $order->order_number,
-                        'box_count' => (string) $boxCount,
-                        'total_box_price' => (string) $totalBoxPrice,
-                    ],
-                    'auto_advance' => false,
-                ]);
-
-                // Create line items for each box type
-                foreach ($boxEntries as $entry) {
-                    $lineDescription = $entry['quantity'] > 1
-                        ? "{$entry['quantity']}x {$entry['box_name']} @ \${$entry['box_price']} each"
-                        : "{$entry['box_name']} (\${$entry['box_price']})";
-
-                    $lineAmount = round($entry['box_price'] * $entry['quantity'], 2);
-
-                    $stripe->invoiceItems->create([
-                        'customer' => $user->stripe_id,
-                        'invoice' => $stripeInvoice->id,
-                        'amount' => intval($lineAmount * 100),
-                        'currency' => $currency,
-                        'description' => $lineDescription,
-                    ]);
-                }
-
-                $stripe->invoices->finalizeInvoice($stripeInvoice->id);
-                $sentInvoice = $stripe->invoices->sendInvoice($stripeInvoice->id);
-
-                $stripeInvoiceId = $stripeInvoice->id;
-                $paymentLink = $sentInvoice->hosted_invoice_url;
-            }
-
-            // 3. Clear any existing boxes and create new OrderBox entries (no GIA yet)
-            $order->boxes()->delete();
-            foreach ($boxEntries as $entry) {
-                OrderBox::create([
-                    'order_id' => $order->id,
-                    'stripe_price_id' => $entry['stripe_price_id'],
-                    'stripe_product_id' => $entry['stripe_product_id'],
-                    'box_size' => $entry['box_size'],
-                    'box_name' => $entry['box_name'],
-                    'box_price' => $entry['box_price'],
-                    'currency' => $entry['currency'],
-                    'quantity' => $entry['quantity'],
-                    'length' => $entry['length'],
-                    'width' => $entry['width'],
-                    'height' => $entry['height'],
-                    'weight' => $entry['weight'],
-                ]);
-            }
-
-            // 4. Update Order with consolidation info
-            $primaryBox = $boxEntries[0];
-            $order->box_price = $totalBoxPrice;
-            $order->protection_total = 0;
-            $order->currency = $currency;
-            $order->box_size = count($boxEntries) === 1 ? $primaryBox['box_size'] : null;
-            $order->stripe_price_id = count($boxEntries) === 1 ? $primaryBox['stripe_price_id'] : null;
-            $order->stripe_product_id = count($boxEntries) === 1 ? $primaryBox['stripe_product_id'] : null;
-
-            // Consolidation payment info
-            $order->stripe_invoice_id = $stripeInvoiceId; // null for manual transfer
-            $order->payment_link = $paymentLink; // null for manual transfer
-
-            // Change status to awaiting payment
-            $order->status = Order::STATUS_AWAITING_PAYMENT;
-
-            // Planned ship date scheduled at consolidation — drives the Operations Board.
-            $order->planned_ship_date = $request->planned_ship_date;
-
-            $order->skipEmailNotifications = true;
-            $order->save();
-
-            DB::commit();
-
-            // 5. Send consolidation email
+        // If re-consolidating an order that already has a Stripe invoice (regenerating the
+        // charge or switching to bank transfer), cancel the previous unpaid invoice so the
+        // customer isn't left with two. Best-effort — never block re-consolidation on this.
+        if ($order->stripe_invoice_id) {
             try {
-                Mail::to($user)->queue(new OrderConsolidatedInvoice($order, $paymentMethod));
-                Log::info('Order consolidated email queued', [
-                    'order_id' => $order->id,
-                    'box_count' => $boxCount,
-                    'total_box_price' => $totalBoxPrice,
-                    'payment_method' => $paymentMethod,
-                ]);
+                $invoicer->voidUnpaid($order->stripe_invoice_id, $stripe);
             } catch (\Exception $e) {
-                Log::error('Failed to queue consolidation email', ['error' => $e->getMessage()]);
+                \Log::warning("Could not void previous invoice {$order->stripe_invoice_id}: {$e->getMessage()}");
             }
+        }
 
-            $message = $paymentMethod === 'manual_transfer'
-                ? "Order consolidated. Bank transfer details sent to customer."
-                : ($boxCount > 1
-                    ? "Order consolidated with {$boxCount} boxes. Invoice sent to customer."
-                    : "Order consolidated. Invoice sent to customer.");
+        // 1. The boxes, priced from Stripe
+        try {
+            $priced = $invoicer->entries($request->boxes, $stripe);
+        } catch (\InvalidArgumentException $e) {
+            return response()->json(['success' => false, 'message' => $e->getMessage()], 422);
+        }
+        $boxEntries = $priced['entries'];
+        $totalBoxPrice = $priced['total'];
+        $boxCount = count($boxEntries);
+        $stripeInvoiceId = null;
+        $paymentLink = null;
 
-            return response()->json([
-                'success' => true,
-                'message' => $message,
-                'data' => [
-                    'order' => $order->fresh()->load(['user', 'items', 'boxes']),
-                    'payment_method' => $paymentMethod,
-                    'payment_link' => $paymentLink,
-                    'boxes' => $boxEntries,
-                    'total_box_price' => $totalBoxPrice,
-                ]
-            ]);
-
+        // 2. The order's boxes and fields, then (Stripe payment) the invoice — LAST, inside the transaction: a failure before
+        // it leaves nothing billed; a failure after it voids the invoice it made (BoxInvoicer, 2026-12-08)
+        DB::beginTransaction();
+        try {
+            $invoicer->applyBoxes($order, $priced, $request->planned_ship_date);
+            if ($paymentMethod === 'stripe') {
+                [$stripeInvoiceId, $paymentLink] = $invoicer->sendInvoice($order, $priced, $stripe);
+                $order->stripe_invoice_id = $stripeInvoiceId;
+                $order->payment_link = $paymentLink;
+                $order->skipEmailNotifications = true;
+                $order->save();
+            }
+            DB::commit();
         } catch (\Exception $e) {
             DB::rollBack();
+            if ($stripeInvoiceId) {
+                try { $invoicer->voidUnpaid($stripeInvoiceId, $stripe); } catch (\Exception $ignored) {}
+            }
             Log::error('Failed to consolidate order', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
             return response()->json(['success' => false, 'message' => $e->getMessage()], 500);
         }
+
+        // 3. Send consolidation email
+        try {
+            Mail::to($user)->queue(new OrderConsolidatedInvoice($order, $paymentMethod));
+            Log::info('Order consolidated email queued', [
+                'order_id' => $order->id,
+                'box_count' => $boxCount,
+                'total_box_price' => $totalBoxPrice,
+                'payment_method' => $paymentMethod,
+            ]);
+        } catch (\Exception $e) {
+            Log::error('Failed to queue consolidation email', ['error' => $e->getMessage()]);
+        }
+
+        $message = $paymentMethod === 'manual_transfer'
+            ? "Order consolidated. Bank transfer details sent to customer."
+            : ($boxCount > 1
+                ? "Order consolidated with {$boxCount} boxes. Invoice sent to customer."
+                : "Order consolidated. Invoice sent to customer.");
+
+        return response()->json([
+            'success' => true,
+            'message' => $message,
+            'data' => [
+                'order' => $order->fresh()->load(['user', 'items', 'boxes']),
+                'payment_method' => $paymentMethod,
+                'payment_link' => $paymentLink,
+                'boxes' => $boxEntries,
+                'total_box_price' => $totalBoxPrice,
+            ]
+        ]);
     }
 
     /**

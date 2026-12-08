@@ -1,0 +1,156 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Order;
+use App\Models\OrderBox;
+use Laravel\Cashier\Cashier;
+
+/**
+ * THE ONE WAY A CONSOLIDATED ORDER IS BILLED (2026-12-08). Used by POST /admin/orders/{order}/consolidate and by
+ * POST /admin/box-prep/bill, so the two can never bill differently. The order of things matters:
+ *   entries()     the boxes priced from Stripe (no writes)
+ *   applyBoxes()  the order's boxes and fields written (inside the caller's DB transaction)
+ *   sendInvoice() the Stripe invoice created, finalized and SENT — last, so a failure before it leaves nothing billed
+ * voidUnpaid() takes back an unpaid invoice (void when open, delete when a draft).
+ */
+class BoxInvoicer
+{
+    /** The Stripe client (a test binds 'boxly.stripe'). */
+    public static function stripe()
+    {
+        return app()->bound('boxly.stripe') ? app('boxly.stripe') : Cashier::stripe();
+    }
+
+    /**
+     * The boxes, priced. Each input: {stripe_price_id, quantity?, price?, length?, width?, height?, weight?}.
+     * Returns ['entries' => [...], 'total' => float, 'currency' => 'mxn'].
+     * @throws \InvalidArgumentException naming the bad price id
+     */
+    public function entries(array $boxes, $stripe): array
+    {
+        $entries = [];
+        $total = 0;
+        $currency = 'mxn';
+        foreach ($boxes as $boxInput) {
+            try {
+                $stripePrice = $stripe->prices->retrieve($boxInput['stripe_price_id'], ['expand' => ['product']]);
+            } catch (\Exception $e) {
+                throw new \InvalidArgumentException("Invalid Stripe Price ID: {$boxInput['stripe_price_id']}");
+            }
+            $quantity = $boxInput['quantity'] ?? 1;
+            // a manual per-box override (a reduced-size box) falls back to the Stripe product's list price
+            $boxPrice = isset($boxInput['price']) ? (float) $boxInput['price'] : $stripePrice->unit_amount / 100;
+            $currency = strtolower($stripePrice->currency);
+            $entries[] = [
+                'stripe_price_id' => $stripePrice->id,
+                'stripe_product_id' => $stripePrice->product->id,
+                'box_size' => $stripePrice->product->metadata->type ?? null,
+                'box_name' => $stripePrice->product->name,
+                'box_price' => $boxPrice,
+                'currency' => $currency,
+                'quantity' => $quantity,
+                'length' => $boxInput['length'] ?? null,
+                'width' => $boxInput['width'] ?? null,
+                'height' => $boxInput['height'] ?? null,
+                'weight' => $boxInput['weight'] ?? null,
+            ];
+            $total += $boxPrice * $quantity;
+        }
+
+        return ['entries' => $entries, 'total' => $total, 'currency' => $currency];
+    }
+
+    /** The order's boxes replaced and its consolidation fields set (status awaiting_payment). No Stripe, no email. */
+    public function applyBoxes(Order $order, array $priced, string $shipDate): void
+    {
+        $order->boxes()->delete();
+        foreach ($priced['entries'] as $entry) {
+            OrderBox::create(['order_id' => $order->id] + $entry);
+        }
+        $entries = $priced['entries'];
+        $primary = $entries[0];
+        $single = count($entries) === 1;
+        $order->box_price = $priced['total'];
+        $order->protection_total = 0;
+        $order->currency = $priced['currency'];
+        $order->box_size = $single ? $primary['box_size'] : null;
+        $order->stripe_price_id = $single ? $primary['stripe_price_id'] : null;
+        $order->stripe_product_id = $single ? $primary['stripe_product_id'] : null;
+        $order->stripe_invoice_id = null;
+        $order->payment_link = null;
+        $order->status = Order::STATUS_AWAITING_PAYMENT;
+        $order->planned_ship_date = $shipDate;
+        $order->skipEmailNotifications = true;
+        $order->save();
+    }
+
+    /**
+     * The Stripe invoice for the order's boxes: created, finalized and sent (Stripe emails it). Returns [invoice_id, hosted_url].
+     * $idempotencyKey makes a retried request return Stripe's first invoice instead of creating a second.
+     */
+    public function sendInvoice(Order $order, array $priced, $stripe, ?string $idempotencyKey = null): array
+    {
+        $user = $order->user;
+        if (! $user->stripe_id) {
+            $user->createAsStripeCustomer();
+        }
+        $count = count($priced['entries']);
+        $opts = fn (string $part) => $idempotencyKey ? ['idempotency_key' => "{$idempotencyKey}:{$part}"] : [];
+        $invoice = $stripe->invoices->create([
+            'customer' => $user->stripe_id,
+            'currency' => $priced['currency'],
+            'collection_method' => 'send_invoice',
+            'days_until_due' => 3,
+            'description' => $count > 1 ? "Box Payment for Order {$order->order_number} - {$count} boxes" : "Box Payment for Order {$order->order_number}",
+            'metadata' => [
+                'type' => 'box_payment',
+                'order_type' => $order->order_type ?? 'shipping',
+                'order_id' => (string) $order->id,
+                'order_number' => $order->order_number,
+                'box_count' => (string) $count,
+                'total_box_price' => (string) $priced['total'],
+            ],
+            'auto_advance' => false,
+        ], $opts('invoice'));
+        // a failure after the invoice exists takes it back before saying so (a half-made invoice is never left behind)
+        try {
+        foreach ($priced['entries'] as $i => $entry) {
+            $line = round($entry['box_price'] * $entry['quantity'], 2);
+            $stripe->invoiceItems->create([
+                'customer' => $user->stripe_id,
+                'invoice' => $invoice->id,
+                'amount' => intval($line * 100),
+                'currency' => $priced['currency'],
+                'description' => $entry['quantity'] > 1 ? "{$entry['quantity']}x {$entry['box_name']} @ \${$entry['box_price']} each" : "{$entry['box_name']} (\${$entry['box_price']})",
+            ], $opts("item{$i}"));
+        }
+        $stripe->invoices->finalizeInvoice($invoice->id);
+        $sent = $stripe->invoices->sendInvoice($invoice->id);
+        } catch (\Throwable $e) {
+            try { $this->voidUnpaid($invoice->id, $stripe); } catch (\Throwable $ignored) {}
+            throw $e;
+        }
+
+        return [$invoice->id, $sent->hosted_invoice_url];
+    }
+
+    /**
+     * Take back an unpaid invoice: void when open, delete when a draft, nothing when already void. Returns the id handled.
+     * @throws \RuntimeException('invoice_paid') when Stripe says it is paid
+     */
+    public function voidUnpaid(string $invoiceId, $stripe): string
+    {
+        $invoice = $stripe->invoices->retrieve($invoiceId);
+        if ($invoice->status === 'paid') {
+            throw new \RuntimeException('invoice_paid');
+        }
+        if ($invoice->status === 'open') {
+            $stripe->invoices->voidInvoice($invoice->id);
+        } elseif ($invoice->status === 'draft') {
+            $stripe->invoices->delete($invoice->id);
+        }
+
+        return $invoice->id;
+    }
+}
