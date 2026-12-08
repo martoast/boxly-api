@@ -236,4 +236,22 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->assertSame(0, $o->fresh()->boxes()->count());
         Mail::assertNothingQueued();
     }
+
+    // THE GUARD STOPS A DIFFERENT PERSON, NOT A MISSPELLING (Erick's real week, Henry 2026-12-08)
+    public function test_erick_typos_match_and_a_different_person_does_not(): void
+    {
+        $m = fn (string $name, string $written, string $email = 'x@y.com') => \App\Http\Controllers\AdminBoxPrepController::expectMatches(
+            new User(['name' => $name, 'email' => $email, 'phone' => '+520000000000']), ['name' => $written]);
+        $this->assertTrue($m('Arely Peñaloza', 'Areli Peñalazo'));
+        $this->assertTrue($m('Polet Mata Flores', 'Paulette Mataflores'));
+        $this->assertTrue($m('Yesenia Velázquez', 'Llesenia Belasquez'));
+        $this->assertTrue($m('Guadalupe Ley Velasco', 'Guadalupe Ley'));
+        $this->assertTrue($m('Maria Lopez', 'María Sánchez López', 'mariasanchezlopez@gmail.com'));
+        $this->assertTrue($m('Polet Mata Flores', 'Polet'));
+        $this->assertFalse($m('Alma Pauleth Castro Acosta', 'Paulette Mataflores'), 'Alma is not Paulette/Polet');
+        $this->assertFalse($m('Alma Pauleth Castro Acosta', 'Polet Mata Flores'));
+        $this->assertFalse($m('Maria Lopez', 'Mario Lopez'), 'Maria and Mario are two people (a/o)');
+        $this->assertFalse($m('Jose Perez', 'Juan Perez'));
+        $this->assertFalse($m('Maria Lopez', 'Maria Gonzalez'), 'a different surname');
+    }
 }
