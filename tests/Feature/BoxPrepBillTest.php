@@ -19,8 +19,15 @@ use Tests\LiveShoppingTestCase;
 class BoxPrepBillTest extends LiveShoppingTestCase
 {
     public array $calls = [];
-    public bool $failSend = false;
+    /** null, or the exception Stripe's send fails with (once per value; set again to fail again) */
+    public ?\Throwable $failSend = null;
+    /** the invoice create times out AFTER Stripe made it (an unknown outcome) — once */
+    public bool $createTimesOut = false;
     public string $existingInvoiceStatus = 'open';
+    /** the fake Stripe's own invoices: id => [status, items, sent] — remembered per idempotency key like Stripe */
+    public array $stripeInvoices = [];
+    public array $stripeKeys = [];
+    public array $stripeItemKeys = [];
 
     protected function setUp(): void
     {
@@ -54,13 +61,31 @@ class BoxPrepBillTest extends LiveShoppingTestCase
             'prices' => new class($test, $obj) { public function __construct(private $t, private $o) {} public function retrieve($id, $opts = []) { $this->t->calls[] = "price $id";
                 return ($this->o)(['id' => $id, 'unit_amount' => 240000, 'currency' => 'mxn', 'product' => ['id' => 'prod_small', 'name' => 'Small Box', 'metadata' => ['type' => 'small']]]); } },
             'invoices' => new class($test, $obj) { public function __construct(private $t, private $o) {}
-                public function create($p, $opts = []) { $this->t->calls[] = 'invoice create ' . ($opts['idempotency_key'] ?? '-'); return ($this->o)(['id' => 'in_new_' . count($this->t->calls)]); }
-                public function finalizeInvoice($id) { $this->t->calls[] = "finalize $id"; return ($this->o)(['id' => $id]); }
-                public function sendInvoice($id) { if ($this->t->failSend) throw new \Exception('stripe down'); $this->t->calls[] = "send $id"; return ($this->o)(['id' => $id, 'hosted_invoice_url' => "https://invoice.stripe.com/$id"]); }
-                public function retrieve($id) { $this->t->calls[] = "retrieve $id"; return ($this->o)(['id' => $id, 'status' => str_starts_with($id, 'in_new') ? 'open' : $this->t->existingInvoiceStatus]); }
-                public function voidInvoice($id) { $this->t->calls[] = "void $id"; return ($this->o)(['id' => $id]); }
-                public function delete($id) { $this->t->calls[] = "delete $id"; return ($this->o)(['id' => $id]); } },
-            'invoiceItems' => new class($test) { public function __construct(private $t) {} public function create($p, $opts = []) { $this->t->calls[] = 'item'; return (object) ['id' => 'ii']; } },
+                public function create($p, $opts = []) {
+                    $k = $opts['idempotency_key'] ?? null;
+                    $this->t->calls[] = 'invoice create ' . ($k ?? '-');
+                    if ($k && isset($this->t->stripeKeys[$k])) return ($this->o)(['id' => $this->t->stripeKeys[$k], 'status' => 'draft']); // Stripe replays the FIRST answer
+                    $id = 'in_new_' . (count($this->t->stripeInvoices) + 1);
+                    $this->t->stripeInvoices[$id] = ['status' => 'draft', 'items' => 0, 'sent' => 0];
+                    if ($k) $this->t->stripeKeys[$k] = $id;
+                    if ($this->t->createTimesOut) { $this->t->createTimesOut = false; throw \Stripe\Exception\ApiConnectionException::factory('Request timed out'); }
+                    return ($this->o)(['id' => $id, 'status' => 'draft']);
+                }
+                public function finalizeInvoice($id) { $this->t->calls[] = "finalize $id"; if (isset($this->t->stripeInvoices[$id])) $this->t->stripeInvoices[$id]['status'] = 'open'; return ($this->o)(['id' => $id]); }
+                public function sendInvoice($id) {
+                    if ($e = $this->t->failSend) { $this->t->failSend = null; throw $e; }
+                    $this->t->calls[] = "send $id"; if (isset($this->t->stripeInvoices[$id])) $this->t->stripeInvoices[$id]['sent']++;
+                    return ($this->o)(['id' => $id, 'hosted_invoice_url' => "https://invoice.stripe.com/$id"]);
+                }
+                public function retrieve($id) { $this->t->calls[] = "retrieve $id"; return ($this->o)(['id' => $id, 'status' => $this->t->stripeInvoices[$id]['status'] ?? $this->t->existingInvoiceStatus, 'hosted_invoice_url' => "https://invoice.stripe.com/$id"]); }
+                public function voidInvoice($id) { $this->t->calls[] = "void $id"; if (isset($this->t->stripeInvoices[$id])) $this->t->stripeInvoices[$id]['status'] = 'void'; return ($this->o)(['id' => $id]); }
+                public function delete($id) { $this->t->calls[] = "delete $id"; unset($this->t->stripeInvoices[$id]); return ($this->o)(['id' => $id]); } },
+            'invoiceItems' => new class($test) { public function __construct(private $t) {} public function create($p, $opts = []) {
+                $this->t->calls[] = 'item';
+                $k = $opts['idempotency_key'] ?? null;
+                if (! $k || ! isset($this->t->stripeItemKeys[$k])) { if ($k) $this->t->stripeItemKeys[$k] = true; if (isset($this->t->stripeInvoices[$p['invoice']])) $this->t->stripeInvoices[$p['invoice']]['items']++; }
+                return (object) ['id' => 'ii'];
+            } },
         ]);
     }
 
@@ -194,15 +219,14 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $polet = $this->customer();
         $o = $this->order($polet, 'awaiting_packages', [], items: 2, arrived: false);
         $other = $this->order($polet, 'packages_complete', [], items: 1, arrived: true);
-        $this->failSend = true;
+        $this->failSend = \Stripe\Exception\InvalidRequestException::factory('Invoice cannot be sent', 400);
         $this->bill($this->admin(), $polet)->assertStatus(500)->assertJsonPath('code', 'billing_failed');
         $this->assertSame('awaiting_packages', $o->fresh()->status, 'status not moved');
         $this->assertNotNull(Order::find($other->id), 'nothing merged');
         $this->assertSame(2, DB::table('order_items')->where('order_id', $o->id)->where('arrived', false)->count(), 'nothing marked arrived');
         $this->assertSame(0, BoxPrepBill::count());
         $this->assertTrue(collect($this->calls)->contains(fn ($c) => str_starts_with($c, 'void in_new')), 'the half-made invoice is voided');
-        $this->failSend = false;
-        $this->bill($this->admin(), $polet)->assertOk()->assertJsonPath('idempotent_replay', false); // a clean retry with the same key works…
+                $this->bill($this->admin(), $polet)->assertOk()->assertJsonPath('idempotent_replay', false); // a clean retry with the same key works…
         // …on a NEW Stripe key: the first one would replay the invoice that was just voided
         $creates = array_values(array_filter($this->calls, fn ($c) => str_starts_with($c, 'invoice create')));
         $this->assertStringEndsWith(":invoice", $creates[0]);
@@ -240,7 +264,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
     {
         $polet = $this->customer();
         $o = $this->order($polet, 'packages_complete', [], items: 1, arrived: true);
-        $this->failSend = true;
+        $this->failSend = \Stripe\Exception\InvalidRequestException::factory('Invoice cannot be sent', 400);
         $this->actingAs($this->admin())->postJson("/admin/orders/{$o->id}/consolidate", ['boxes' => [['stripe_price_id' => 'price_small']], 'planned_ship_date' => '2026-12-10'])->assertStatus(500);
         $this->assertSame('packages_complete', $o->fresh()->status);
         $this->assertSame(0, $o->fresh()->boxes()->count());
@@ -263,5 +287,35 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->assertFalse($m('Maria Lopez', 'Mario Lopez'), 'Maria and Mario are two people (a/o)');
         $this->assertFalse($m('Jose Perez', 'Juan Perez'));
         $this->assertFalse($m('Maria Lopez', 'Maria Gonzalez'), 'a different surname');
+    }
+
+    public function test_an_unknown_stripe_outcome_is_continued_never_duplicated(): void
+    {
+        // Stripe MADE the invoice but the answer timed out: Boxly cannot void what it never saw. The retry (same key) must pick up
+        // Stripe's own invoice — never create a second live one (Neon's review, 2026-12-09)
+        $polet = $this->customer();
+        $this->order($polet, 'packages_complete', [], items: 1, arrived: true);
+        $this->createTimesOut = true;
+        $this->bill($this->admin(), $polet)->assertStatus(500)->assertJsonPath('code', 'billing_failed');
+        $this->assertCount(1, $this->stripeInvoices, 'Stripe has one (draft) invoice');
+        $this->assertSame([], array_filter($this->calls, fn ($c) => str_starts_with($c, 'void')), 'nothing voided: the outcome was unknown');
+        $this->bill($this->admin(), $polet)->assertOk()->assertJsonPath('idempotent_replay', false);
+        $live = array_filter($this->stripeInvoices, fn ($i) => $i['status'] !== 'void');
+        $this->assertCount(1, $this->stripeInvoices, 'still exactly ONE invoice at Stripe');
+        $this->assertSame(['status' => 'open', 'items' => 1, 'sent' => 1], reset($live), 'finished and sent once');
+        $creates = array_values(array_filter($this->calls, fn ($c) => str_starts_with($c, 'invoice create')));
+        $this->assertSame($creates[0], $creates[1], 'the retry used the SAME Stripe key');
+    }
+
+    public function test_a_send_that_times_out_after_finalizing_is_sent_on_retry_not_rebilled(): void
+    {
+        $polet = $this->customer();
+        $this->order($polet, 'packages_complete', [], items: 1, arrived: true);
+        $this->failSend = \Stripe\Exception\ApiConnectionException::factory('Connection reset'); // finalized, then the send's answer is lost
+        $this->bill($this->admin(), $polet)->assertStatus(500);
+        $this->assertSame('open', reset($this->stripeInvoices)['status'], 'left as Stripe has it, not voided');
+        $this->bill($this->admin(), $polet)->assertOk();
+        $this->assertCount(1, $this->stripeInvoices);
+        $this->assertSame(['status' => 'open', 'items' => 1, 'sent' => 1], reset($this->stripeInvoices), 'not finalized twice, no duplicate lines');
     }
 }

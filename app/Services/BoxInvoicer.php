@@ -87,7 +87,12 @@ class BoxInvoicer
 
     /**
      * The Stripe invoice for the order's boxes: created, finalized and sent (Stripe emails it). Returns [invoice_id, hosted_url].
-     * $idempotencyKey makes a retried request return Stripe's first invoice instead of creating a second.
+     * $idempotencyKey makes a retried request CONTINUE Stripe's first invoice instead of creating a second (2026-12-09, Neon): the
+     * create is replayed by Stripe, then the invoice's LIVE state decides — draft: lines + finalize + send; open: send; paid: done;
+     * void: this key's invoice was taken back (StaleInvoiceKey: the caller moves to a fresh key).
+     * Failures: a DEFINITIVE Stripe error (4xx) voids the half-made invoice and says whether the void was confirmed (BillingFailed);
+     * an UNKNOWN outcome (timeout, dropped connection, Stripe 5xx) voids nothing — Stripe may have done it — and is rethrown as is,
+     * so the retry uses the SAME key and picks up where Stripe is.
      */
     public function sendInvoice(Order $order, array $priced, $stripe, ?string $idempotencyKey = null): array
     {
@@ -110,29 +115,47 @@ class BoxInvoicer
                 'order_number' => $order->order_number,
                 'box_count' => (string) $count,
                 'total_box_price' => (string) $priced['total'],
+                'idempotency_key' => (string) $idempotencyKey,
             ],
             'auto_advance' => false,
         ], $opts('invoice'));
-        // a failure after the invoice exists takes it back before saying so (a half-made invoice is never left behind)
-        try {
-        foreach ($priced['entries'] as $i => $entry) {
-            $line = round($entry['box_price'] * $entry['quantity'], 2);
-            $stripe->invoiceItems->create([
-                'customer' => $user->stripe_id,
-                'invoice' => $invoice->id,
-                'amount' => intval($line * 100),
-                'currency' => $priced['currency'],
-                'description' => $entry['quantity'] > 1 ? "{$entry['quantity']}x {$entry['box_name']} @ \${$entry['box_price']} each" : "{$entry['box_name']} (\${$entry['box_price']})",
-            ], $opts("item{$i}"));
+        // a replayed create answers with the FIRST response (a draft then): read where the invoice really is now
+        $status = $idempotencyKey ? ($stripe->invoices->retrieve($invoice->id)->status ?? 'draft') : 'draft';
+        if ($status === 'void' || $status === 'uncollectible') throw new StaleInvoiceKey($invoice->id);
+        if ($status === 'paid') {
+            return [$invoice->id, $stripe->invoices->retrieve($invoice->id)->hosted_invoice_url ?? null];
         }
-        $stripe->invoices->finalizeInvoice($invoice->id);
-        $sent = $stripe->invoices->sendInvoice($invoice->id);
+        try {
+            if ($status === 'draft') {
+                foreach ($priced['entries'] as $i => $entry) {
+                    $line = round($entry['box_price'] * $entry['quantity'], 2);
+                    $stripe->invoiceItems->create([
+                        'customer' => $user->stripe_id,
+                        'invoice' => $invoice->id,
+                        'amount' => intval($line * 100),
+                        'currency' => $priced['currency'],
+                        'description' => $entry['quantity'] > 1 ? "{$entry['quantity']}x {$entry['box_name']} @ \${$entry['box_price']} each" : "{$entry['box_name']} (\${$entry['box_price']})",
+                    ], $opts("item{$i}"));
+                }
+                $stripe->invoices->finalizeInvoice($invoice->id);
+            }
+            $sent = $stripe->invoices->sendInvoice($invoice->id);
         } catch (\Throwable $e) {
-            try { $this->voidUnpaid($invoice->id, $stripe); } catch (\Throwable $ignored) {}
-            throw $e;
+            if (! self::definitive($e)) throw $e; // unknown: leave it, the same key continues it
+            $voided = false;
+            try { $this->voidUnpaid($invoice->id, $stripe); $voided = true; } catch (\Throwable $ignored) {}
+            throw new BillingFailed($e, $voided);
         }
 
         return [$invoice->id, $sent->hosted_invoice_url];
+    }
+
+    /** Stripe refused the request for good (4xx, not a rate limit or an idempotency clash): retrying it unchanged cannot help. */
+    public static function definitive(\Throwable $e): bool
+    {
+        if (! $e instanceof \Stripe\Exception\ApiErrorException || $e instanceof \Stripe\Exception\ApiConnectionException) return false;
+        $s = (int) $e->getHttpStatus();
+        return $s >= 400 && $s < 500 && ! in_array($s, [409, 429], true);
     }
 
     /**

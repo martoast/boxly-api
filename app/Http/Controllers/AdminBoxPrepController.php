@@ -120,9 +120,10 @@ class AdminBoxPrepController extends Controller
         $paymentMethod = $data['payment_method'] ?? 'stripe';
         $notify = $request->has('notify') ? $request->boolean('notify') : true;
         $invoiceId = null;
-        // Only a success is stored under the key (refusals and failures never are, so a retry after a fix runs for real). A handled
-        // failure voids the invoice Stripe made; Stripe would replay that voided invoice for the same idempotency key for 24 h, so
-        // each handled failure moves the retry onto a new Stripe key. A crash (nothing voided) keeps the key and resumes the draft.
+        // Only a success is stored under the key (refusals and failures never are, so a retry after a fix runs for real). The STRIPE
+        // key moves on (…:r1, :r2) only when Stripe's state is KNOWN to be clean: a definitive refusal with the half-made invoice
+        // voided and confirmed, or a key whose invoice was voided. An unknown outcome (timeout, dropped connection, 5xx) keeps the
+        // key: the retry replays the create and continues Stripe's own invoice — never a second live one (Neon, 2026-12-09).
         $attemptKey = "boxprep-attempt:{$key}";
         $attempt = (int) Cache::get($attemptKey, 0);
         DB::beginTransaction();
@@ -185,10 +186,14 @@ class AdminBoxPrepController extends Controller
             DB::commit();
         } catch (\Throwable $e) {
             DB::rollBack();
-            Cache::put($attemptKey, $attempt + 1, now()->addDays(2));
-            if ($invoiceId) {
-                try { $invoicer->voidUnpaid($invoiceId, $stripe); } catch (\Throwable $ignored) {}
+            $fresh = false;
+            if ($e instanceof \App\Services\StaleInvoiceKey) $fresh = true;
+            elseif ($e instanceof \App\Services\BillingFailed) $fresh = $e->voided;
+            elseif (BoxInvoicer::definitive($e)) $fresh = true; // refused at create: no invoice exists
+            elseif ($invoiceId) { // Stripe finished, our side failed after: take the invoice back; a fresh key only once that is confirmed
+                try { $invoicer->voidUnpaid($invoiceId, $stripe); $fresh = true; } catch (\Throwable $ignored) {}
             }
+            if ($fresh) Cache::put($attemptKey, $attempt + 1, now()->addDays(2));
             Log::error('box-prep bill failed', ['customer_id' => $customer->id, 'key' => $key, 'error' => $e->getMessage()]);
             // also in the server output (the app log is a file inside the container; 2026-12-09 failures were invisible)
             Log::channel('stderr')->error('box-prep bill failed', ['customer_id' => $customer->id, 'key' => $key, 'error' => get_class($e) . ': ' . $e->getMessage(), 'at' => basename($e->getFile()) . ':' . $e->getLine()]);
