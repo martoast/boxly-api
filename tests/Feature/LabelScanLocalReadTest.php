@@ -80,6 +80,14 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         User::factory()->createQuietly(['role' => 'customer', 'name' => 'Fernando Antonio Guevara Garcia']);
         $r = $this->upload([['tracking_number' => '1Z0103', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
         $this->assertSame(['ambiguous', null], [$r->json('data.0.match_status'), $r->json('data.0.user_id')]);
+        // …until people have confirmed it for José 3 times (and never for the other): then it is his again, without a tap
+        $ask = $r->json('data.0.id');
+        $this->actingAs($this->admin)->putJson("/admin/label-scans/{$ask}", ['user_id' => $jose->id])->assertOk(); // 2nd confirmation
+        $r = $this->upload([['tracking_number' => '1Z0104', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
+        $this->assertSame('ambiguous', $r->json('data.0.match_status'), 'two confirmations are not enough');
+        $this->actingAs($this->admin)->putJson('/admin/label-scans/' . $r->json('data.0.id'), ['user_id' => $jose->id])->assertOk(); // 3rd
+        $r = $this->upload([['tracking_number' => '1Z0105', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
+        $this->assertSame(['matched', $jose->id, 'alias'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.match_why')]);
     }
 
     public function test_a_name_given_to_two_customers_or_one_word_is_never_sure(): void

@@ -164,10 +164,14 @@ class CustomerNameMatch
         $loose = $customers->filter(fn ($u) => self::looseMatches($u, $name))->pluck('id')->all();
         $all = array_values(array_unique(array_merge($strict, $loose)));
         $key = self::aliasKey($name);
-        $alias = $aliases !== null ? ($aliases[$key] ?? []) : \App\Models\LabelNameAlias::where('name_key', $key)->pluck('user_id')->all();
-        $alias = array_values(array_unique(array_map('intval', $alias)));
-        // a remembered name: one customer only, at least two words, and nobody else could also be it now
-        if (count($alias) === 1 && str_word_count($key) >= 2 && ! array_diff($all, $alias)) return self::result('matched', $alias[0], 'alias', $alias);
+        $rows = $aliases !== null ? array_map(fn ($id) => ['user_id' => (int) $id, 'count' => 1], $aliases[$key] ?? [])
+            : \App\Models\LabelNameAlias::where('name_key', $key)->get(['user_id', 'count'])->map(fn ($r) => ['user_id' => (int) $r->user_id, 'count' => (int) $r->count])->all();
+        $alias = array_values(array_unique(array_column($rows, 'user_id')));
+        // a remembered name: one customer only, at least two words, and nobody else could also be it now — or, when another customer
+        // could (two Fernando Garcias), people confirmed it for this one at least 3 times and never for anyone else (Alex 2026-12-08:
+        // the Fernando Garcia who gets the packages should not need a tap every time)
+        $confirmed = count($alias) === 1 ? (int) array_sum(array_column($rows, 'count')) : 0;
+        if (count($alias) === 1 && str_word_count($key) >= 2 && (! array_diff($all, $alias) || $confirmed >= 3)) return self::result('matched', $alias[0], 'alias', $alias);
         if (count($strict) === 1 && count($all) === 1) return self::result('matched', $strict[0], 'strict', $all);
         if (count($all) >= 2 || count($alias) >= 2) return self::result('ambiguous', null, 'ambiguous', array_values(array_unique(array_merge($all, $alias))));
         if (count($all) === 1) return self::result('likely', $all[0], 'loose_only', $all);
