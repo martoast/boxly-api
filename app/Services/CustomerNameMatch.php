@@ -108,6 +108,23 @@ class CustomerNameMatch
         return [$best ?: null, count($found) ? self::result('ambiguous', null, 'ambiguous', array_keys($found)) : $first];
     }
 
+    /**
+     * Every rotation the phone read ([{name, name_lines}], in its order): the first pass that names someone (sure, likely or
+     * ambiguous) decides; none of them → none (B2: rotate until matched — the 0° pass can look like a name and still name
+     * nobody, 6 of 185 gold labels). Returns pickName()'s [line, match].
+     */
+    public static function pickFromPasses(array $passes, $customers = null, ?array $aliases = null): array
+    {
+        $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']);
+        $first = null;
+        foreach (array_slice($passes, 0, 4) as $p) {
+            $r = self::pickName(is_array($p) ? $p : [], $customers, $aliases);
+            $first ??= $r;
+            if ($r[1]['status'] !== 'none') return $r;
+        }
+        return $first ?? [null, self::result('none', null, 'none')];
+    }
+
     /** The key a label name is remembered by: prefix off, accents off, lower case, single spaces. */
     public static function aliasKey(?string $name): string
     {

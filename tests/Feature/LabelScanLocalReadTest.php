@@ -92,4 +92,15 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $this->assertSame('ambiguous', CustomerNameMatch::labelMatch('Lupe Ley')['status']);
         $this->assertSame(0, \App\Models\LabelNameAlias::where('name_key', 'lupe')->count());
     }
+
+    public function test_rotations_are_tried_until_one_names_a_customer(): void
+    {
+        $polet = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores']);
+        $l = fn ($t) => ['text' => $t, 'score' => 0.5, 'source' => 'ocr_anchor'];
+        $r = $this->upload([['tracking_number' => '1Z0201', 'recipient_name' => 'NWSDMA', 'passes' => [
+            ['name' => 'NWSDMA', 'name_lines' => [$l('NWSDMA')]],                        // 0°: looks like a name, names nobody
+            ['name' => 'BOXLY POLET MATA FLORES', 'name_lines' => [$l('BOXLY POLET MATA FLORES')]], // 90°
+        ]]])->assertCreated();
+        $this->assertSame(['matched', $polet->id, 'BOXLY POLET MATA FLORES'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.recipient_name')]);
+    }
 }

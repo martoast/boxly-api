@@ -162,6 +162,13 @@ class AdminLabelScanController extends Controller
             'packages.*.name_lines.*.text'     => 'required|string|max:255',
             'packages.*.name_lines.*.source'   => 'nullable|string|max:20',
             'packages.*.name_lines.*.score'    => 'nullable|numeric',
+            // every rotation the phone read, in its order: tried until one names a customer (B2: rotate until matched)
+            'packages.*.passes'                => 'nullable|array|max:4',
+            'packages.*.passes.*.name'         => 'nullable|string|max:255',
+            'packages.*.passes.*.name_lines'   => 'nullable|array|max:12',
+            'packages.*.passes.*.name_lines.*.text'   => 'required|string|max:255',
+            'packages.*.passes.*.name_lines.*.source' => 'nullable|string|max:20',
+            'packages.*.passes.*.name_lines.*.score'  => 'nullable|numeric',
         ]);
 
         // Where it was scanned: an employee's own warehouse; an admin says which, default Tijuana — that is where the
@@ -208,8 +215,9 @@ class AdminLabelScanController extends Controller
             }
             // read on the phone (name_lines): the label rule — 2D name first, then the best line, then exactly one customer across the
             // lines; two possible customers stay a question for the card. Otherwise (the old AI read) the old matcher.
-            if (! empty($package['name_lines'])) {
-                [$used, $match] = CustomerNameMatch::pickName(['name' => $package['recipient_name'] ?? null, 'name_lines' => $package['name_lines']], $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']));
+            if (! empty($package['name_lines']) || ! empty($package['passes'])) {
+                $passes = ! empty($package['passes']) ? $package['passes'] : [['name' => $package['recipient_name'] ?? null, 'name_lines' => $package['name_lines']]];
+                [$used, $match] = CustomerNameMatch::pickFromPasses($passes, $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']));
                 $package['recipient_name'] = $used ?? ($package['recipient_name'] ?? null);
                 // LIKELY keeps its one candidate as a suggestion for the card, never as the owner
                 $package['match_why'] = $match['why'];
@@ -217,7 +225,7 @@ class AdminLabelScanController extends Controller
             } else {
                 $match = $matcher->match($package['recipient_name'] ?? null);
             }
-            unset($package['name_lines']);
+            unset($package['name_lines'], $package['passes']);
             $row = LabelScan::create([
                 ...$package,
                 'user_id'      => $match['user_id'],
