@@ -19,7 +19,7 @@ class LabelScanArrivalsTest extends LiveShoppingTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        foreach (['2026_04_29_000007_add_team_to_users.php', '2026_10_07_000000_create_label_scans_table.php', '2026_04_30_000000_create_personal_access_tokens_table.php', '2026_10_09_000000_add_warehouse_locations.php', '2026_11_25_000000_add_customer_match_to_label_scans.php', '2026_11_25_010000_add_cleared_at_to_label_scans.php'] as $m) {
+        foreach (['2026_04_29_000007_add_team_to_users.php', '2026_10_07_000000_create_label_scans_table.php', '2026_04_30_000000_create_personal_access_tokens_table.php', '2026_10_09_000000_add_warehouse_locations.php', '2026_11_25_000000_add_customer_match_to_label_scans.php', '2026_11_25_010000_add_cleared_at_to_label_scans.php', '2026_12_09_000000_label_match_confidence.php'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/{$m}", '--force' => true]);
         }
         Storage::fake('spaces');

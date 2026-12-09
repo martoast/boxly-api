@@ -21,6 +21,7 @@ class LabelScan extends Model
         'suite',
         'user_id',
         'match_status',
+        'match_why',
         'ship_from',
         'store_order_numbers',
         'barcodes',

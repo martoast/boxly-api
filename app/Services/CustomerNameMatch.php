@@ -80,41 +80,83 @@ class CustomerNameMatch
     }
 
     /**
-     * A LABEL'S NAME → its customer, from the phone's own reader (2026-12-08, local reader, no OpenAI): name_lines [{text, score,
-     * source: barcode_2d|ocr_anchor|ocr_line|ocr_join}] ranked + the best line. A 2D-barcode name is the only one used; else the
-     * best line; only if it names nobody, the top 8 lines — a match only when exactly ONE customer comes out of all of them
-     * (2+ different = ambiguous: the "¿De quién es?" card asks). Returns [the line used, ['status' => matched|ambiguous|none, 'user_id']].
+     * A LABEL'S NAME → its customer, with HOW SURE (Alex 2026-12-08: names differ between the label and the account — know which
+     * customer it is and when to be confident). From the phone's reader: name_lines [{text, score, source: barcode_2d|ocr_anchor|
+     * ocr_line|ocr_join}] ranked + the best line. A 2D-barcode name is the only one used; else the best line; only if it names
+     * nobody, the top 8 lines — sure/likely only when exactly ONE customer comes out of all of them.
+     * Returns [the line used, labelMatch() result].
      */
-    public static function pickName(array $out, $customers = null): array
+    public static function pickName(array $out, $customers = null, ?array $aliases = null): array
     {
         $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']); // loaded once for every line
         $lines = array_values(array_filter(is_array($out['name_lines'] ?? null) ? $out['name_lines'] : [], fn ($l) => is_array($l) && is_string($l['text'] ?? null) && trim($l['text']) !== ''));
         $best = is_string($out['name'] ?? null) ? trim($out['name']) : '';
         $twoD = collect($lines)->firstWhere('source', 'barcode_2d');
-        if ($twoD) return [trim($twoD['text']), self::labelMatch($twoD['text'], $customers)];
-        $first = self::labelMatch($best, $customers);
-        if ($first['status'] !== 'none' || ! $lines) return [$best ?: null, $first];
-        $hits = [];
-        foreach (array_slice($lines, 0, 8) as $l) {
-            $m = self::labelMatch($l['text'], $customers);
-            if ($m['status'] === 'ambiguous') return [trim($l['text']), $m];
-            if ($m['status'] === 'matched') $hits[$m['user_id']] = trim($l['text']);
+        if ($twoD) {
+            $m = self::labelMatch($twoD['text'], $customers, $aliases);
+            return [trim($twoD['text']), $m['status'] === 'matched' && $m['why'] === 'strict' ? ['why' => '2d'] + $m : $m];
         }
-        if (count($hits) === 1) return [reset($hits), ['status' => 'matched', 'user_id' => array_key_first($hits)]];
-        return [$best ?: null, ['status' => count($hits) ? 'ambiguous' : 'none', 'user_id' => null]];
+        $first = self::labelMatch($best, $customers, $aliases);
+        if ($first['status'] !== 'none' || ! $lines) return [$best ?: null, $first];
+        $found = [];
+        foreach (array_slice($lines, 0, 8) as $l) {
+            $m = self::labelMatch($l['text'], $customers, $aliases);
+            if ($m['status'] === 'ambiguous') return [trim($l['text']), $m];
+            if ($m['user_id']) $found[$m['user_id']] ??= [trim($l['text']), $m];
+        }
+        if (count($found) === 1) return reset($found);
+        return [$best ?: null, count($found) ? self::result('ambiguous', null, 'ambiguous', array_keys($found)) : $first];
     }
 
-    /** The label rule for one line: a match only when exactly ONE customer passes strict AND no other customer passes loose. */
-    public static function labelMatch(?string $name, $customers = null): array
+    /** The key a label name is remembered by: prefix off, accents off, lower case, single spaces. */
+    public static function aliasKey(?string $name): string
+    {
+        return trim(preg_replace('/[^a-z0-9]+/', ' ', strtolower(Str::ascii(self::stripLabelPrefix($name)))));
+    }
+
+    /**
+     * One label line → match, in three tiers:
+     *  - SURE (status matched): exactly one customer passes the strict rule and no other passes the loose one (why strict); or a
+     *    name a person already confirmed, always for that one customer, and no OTHER current customer passes strict/loose (alias).
+     *    Auto-assigned.
+     *  - LIKELY (status likely, user_id = that customer): only ONE customer fits at all, but not strictly (second given name,
+     *    nickname, a missing surname: loose_only / partial_only) — the card shows that one customer to confirm with a tap.
+     *  - UNSURE (ambiguous / none): two or more fit, or nobody — the card with candidates and search. Never a pre-pick: with two
+     *    Fernando Garcias the strict rule's favourite was the WRONG one (2026-12-08 benchmark).
+     * Aliases: name_key → [user_id, …] (from label_name_aliases); null = read them.
+     */
+    public static function labelMatch(?string $name, $customers = null, ?array $aliases = null): array
     {
         $name = self::stripLabelPrefix($name);
-        if ($name === '') return ['status' => 'none', 'user_id' => null];
+        if ($name === '') return self::result('none', null, 'none');
         $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']);
         $strict = $customers->filter(fn ($u) => self::expectMatches($u, ['name' => $name]))->pluck('id')->all();
         $loose = $customers->filter(fn ($u) => self::looseMatches($u, $name))->pluck('id')->all();
         $all = array_values(array_unique(array_merge($strict, $loose)));
-        if (count($strict) === 1 && count($all) === 1) return ['status' => 'matched', 'user_id' => $strict[0]];
-        return ['status' => count($all) ? 'ambiguous' : 'none', 'user_id' => null];
+        $key = self::aliasKey($name);
+        $alias = $aliases !== null ? ($aliases[$key] ?? []) : \App\Models\LabelNameAlias::where('name_key', $key)->pluck('user_id')->all();
+        $alias = array_values(array_unique(array_map('intval', $alias)));
+        // a remembered name: one customer only, at least two words, and nobody else could also be it now
+        if (count($alias) === 1 && str_word_count($key) >= 2 && ! array_diff($all, $alias)) return self::result('matched', $alias[0], 'alias', $alias);
+        if (count($strict) === 1 && count($all) === 1) return self::result('matched', $strict[0], 'strict', $all);
+        if (count($all) >= 2 || count($alias) >= 2) return self::result('ambiguous', null, 'ambiguous', array_values(array_unique(array_merge($all, $alias))));
+        if (count($all) === 1) return self::result('likely', $all[0], 'loose_only', $all);
+        // weaker: the first name and one more written word — shown to confirm only when it is the ONLY such customer
+        $w = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii($name)), -1, PREG_SPLIT_NO_EMPTY), fn ($x) => strlen($x) > 2));
+        if (count($w) >= 2) {
+            $partial = $customers->filter(function ($u) use ($w) {
+                $h = preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
+                return $h && self::wordMatches($w[0], [$h[0]], '') && count(array_filter(array_slice($w, 1), fn ($x) => self::wordMatches($x, $h, ''))) >= 1;
+            })->pluck('id')->all();
+            if (count($partial) === 1) return self::result('likely', $partial[0], 'partial_only', $partial);
+            if (count($partial) >= 2) return self::result('ambiguous', null, 'ambiguous', $partial);
+        }
+        return self::result('none', null, 'none');
+    }
+
+    private static function result(string $status, ?int $userId, string $why, array $candidates = []): array
+    {
+        return ['status' => $status, 'user_id' => $userId, 'why' => $why, 'candidates' => array_values(array_map('intval', $candidates))];
     }
 
     /** One written word against the customer's words (and the email's local part): sound-folded, a near-typo allowed. */

@@ -211,11 +211,14 @@ class AdminLabelScanController extends Controller
             if (! empty($package['name_lines'])) {
                 [$used, $match] = CustomerNameMatch::pickName(['name' => $package['recipient_name'] ?? null, 'name_lines' => $package['name_lines']], $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']));
                 $package['recipient_name'] = $used ?? ($package['recipient_name'] ?? null);
+                // LIKELY keeps its one candidate as a suggestion for the card, never as the owner
+                $package['match_why'] = $match['why'];
+                if ($match['status'] === 'likely') { $likely = $match['user_id']; $match['user_id'] = null; }
             } else {
                 $match = $matcher->match($package['recipient_name'] ?? null);
             }
             unset($package['name_lines']);
-            $rows[] = LabelScan::create([
+            $row = LabelScan::create([
                 ...$package,
                 'user_id'      => $match['user_id'],
                 'match_status' => $match['status'],
@@ -226,6 +229,8 @@ class AdminLabelScanController extends Controller
                 'created_by'  => $request->user()->id,
                 'location'    => $location,
             ])->load('creator:id,name');
+            if (isset($likely)) { $row->setAttribute('suggested_user_id', $likely); unset($likely); } // response only: the card's first button
+            $rows[] = $row;
         }
 
         return response()->json(['success' => true, 'data' => $rows], 201);
@@ -298,6 +303,10 @@ class AdminLabelScanController extends Controller
         if ($validated) {
             $labelScan->update($validated);
         }
+        // a person chose the customer: remember what this label name means (the next one with it is sure — see LabelNameAlias)
+        if (array_key_exists('user_id', $validated) && $validated['user_id'] && ! $dismiss) {
+            \App\Models\LabelNameAlias::remember($labelScan->recipient_name, (int) $validated['user_id']);
+        }
 
         return response()->json(['success' => true, 'data' => $labelScan->fresh()->load('creator:id,name'), 'moved' => $moved]);
     }
@@ -336,6 +345,9 @@ class AdminLabelScanController extends Controller
         } else {
             $name = CustomerNameMatch::stripLabelPrefix($labelScan->recipient_name);
             if ($labelScan->user_id) $add($customers->where('id', $labelScan->user_id), 'current');
+            // what the matcher would say now (an alias a person confirmed since, a likely one): first
+            $now = CustomerNameMatch::labelMatch($name, $customers);
+            if ($now['user_id']) $add($customers->where('id', $now['user_id']), $now['why']);
             if ($name !== '') {
                 $add($customers->filter(fn ($u) => CustomerNameMatch::expectMatches($u, ['name' => $name])), 'name');
                 $add($customers->filter(fn ($u) => CustomerNameMatch::looseMatches($u, $name)), 'name_order');

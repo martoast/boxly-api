@@ -15,15 +15,17 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        foreach (['2026_04_29_000007_add_team_to_users.php', '2026_10_07_000000_create_label_scans_table.php', '2026_04_30_000000_create_personal_access_tokens_table.php', '2026_10_09_000000_add_warehouse_locations.php', '2026_11_25_000000_add_customer_match_to_label_scans.php', '2026_11_25_010000_add_cleared_at_to_label_scans.php'] as $m) {
+        foreach (['2026_04_29_000007_add_team_to_users.php', '2026_10_07_000000_create_label_scans_table.php', '2026_04_30_000000_create_personal_access_tokens_table.php', '2026_10_09_000000_add_warehouse_locations.php', '2026_11_25_000000_add_customer_match_to_label_scans.php', '2026_11_25_010000_add_cleared_at_to_label_scans.php', '2026_12_09_000000_label_match_confidence.php'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/{$m}", '--force' => true]);
         }
         Storage::fake('spaces');
     }
 
+    private ?User $admin = null;
+
     private function upload(array $packages)
     {
-        return $this->actingAs(User::factory()->createQuietly(['role' => 'admin']))->post('/admin/label-scans', ['location' => 'san_diego', 'batch' => 'b',
+        return $this->actingAs($this->admin ??= User::factory()->createQuietly(['role' => 'admin']))->post('/admin/label-scans', ['location' => 'san_diego', 'batch' => 'b',
             'image' => UploadedFile::fake()->createWithContent('l.jpg', base64_decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==')),
             'packages' => json_encode($packages)], ['Accept' => 'application/json']);
     }
@@ -53,8 +55,39 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $polet = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores']);
         $ana = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Ana Ruiz Lopez']);
         $l = fn ($t, $src = 'ocr_line') => ['text' => $t, 'score' => 0.5, 'source' => $src];
-        $this->assertSame(['Ana Ruiz Lopez', ['status' => 'matched', 'user_id' => $ana->id]], CustomerNameMatch::pickName(['name' => 'Polet Mata Flores', 'name_lines' => [$l('Ana Ruiz Lopez', 'barcode_2d')]]), 'the 2D name wins');
+        [$used, $m] = CustomerNameMatch::pickName(['name' => 'Polet Mata Flores', 'name_lines' => [$l('Ana Ruiz Lopez', 'barcode_2d')]]);
+        $this->assertSame(['Ana Ruiz Lopez', 'matched', $ana->id, '2d'], [$used, $m['status'], $m['user_id'], $m['why']], 'the 2D name wins');
         $this->assertSame('ambiguous', CustomerNameMatch::pickName(['name' => 'SAN YSIDRO', 'name_lines' => [$l('Polet Mata Flores'), $l('Ana Ruiz Lopez')]])[1]['status'], 'two customers across lines: ask');
-        $this->assertSame(['status' => 'matched', 'user_id' => $polet->id], CustomerNameMatch::pickName(['name' => 'BOXLY Polet Mata Flores'])[1]);
+        $this->assertSame(['matched', $polet->id, 'strict'], array_values(array_intersect_key(CustomerNameMatch::pickName(['name' => 'BOXLY Polet Mata Flores'])[1], array_flip(['status', 'user_id', 'why'])))); 
+    }
+
+    public function test_three_tiers_and_a_person_confirmed_name_becomes_sure(): void
+    {
+        $jose = User::factory()->createQuietly(['role' => 'customer', 'name' => 'José Fernando García Menéndez']);
+        $l = fn ($t) => [['text' => $t, 'score' => 0.9, 'source' => 'ocr_anchor']];
+        // only José fits, but not strictly (second given name): LIKELY — a suggestion for the card, never the owner
+        $r = $this->upload([['tracking_number' => '1Z0101', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
+        $this->assertSame(['likely', null, $jose->id, 'loose_only'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.suggested_user_id'), $r->json('data.0.match_why')]);
+        $first = $r->json('data.0.id');
+        $this->actingAs($this->admin)->postJson("/admin/label-scans/{$first}/candidates")->assertJsonPath('data.0.id', $jose->id);
+        // a person confirms it: the name is remembered, the next label with it is SURE
+        $this->actingAs($this->admin)->putJson("/admin/label-scans/{$first}", ['user_id' => $jose->id])->assertOk();
+        $r = $this->upload([['tracking_number' => '1Z0102', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
+        $this->assertSame(['matched', $jose->id, 'alias'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.match_why')]);
+        // a second Fernando Garcia signs up: the remembered name is a question again
+        User::factory()->createQuietly(['role' => 'customer', 'name' => 'Fernando Antonio Guevara Garcia']);
+        $r = $this->upload([['tracking_number' => '1Z0103', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
+        $this->assertSame(['ambiguous', null], [$r->json('data.0.match_status'), $r->json('data.0.user_id')]);
+    }
+
+    public function test_a_name_given_to_two_customers_or_one_word_is_never_sure(): void
+    {
+        $a = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Lupita Ley Velasco']);
+        $b = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Guadalupe Ley Soto']);
+        \App\Models\LabelNameAlias::remember('BOXLY Lupe Ley', $a->id);
+        \App\Models\LabelNameAlias::remember('BOXLY Lupe Ley', $b->id);
+        \App\Models\LabelNameAlias::remember('BOXLY Lupe', $a->id); // one word: not remembered
+        $this->assertSame('ambiguous', CustomerNameMatch::labelMatch('Lupe Ley')['status']);
+        $this->assertSame(0, \App\Models\LabelNameAlias::where('name_key', 'lupe')->count());
     }
 }
