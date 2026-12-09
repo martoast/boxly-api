@@ -22,6 +22,7 @@ class LabelScan extends Model
         'user_id',
         'match_status',
         'match_why',
+        'suggested_user_id',
         'ship_from',
         'store_order_numbers',
         'barcodes',
@@ -48,6 +49,12 @@ class LabelScan extends Model
     }
 
     /** The customer the label names (see App\Services\LabelScanMatcher), when one was matched or assigned. */
+    /** LIKELY: the one customer this scan could be, waiting for a person to confirm. */
+    public function suggested(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'suggested_user_id');
+    }
+
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);

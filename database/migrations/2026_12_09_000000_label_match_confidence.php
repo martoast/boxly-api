@@ -16,6 +16,8 @@ return new class extends Migration
     {
         Schema::table('label_scans', function (Blueprint $table) {
             if (! Schema::hasColumn('label_scans', 'match_why')) $table->string('match_why', 20)->nullable()->after('match_status');
+            // LIKELY: the one customer it could be, for a person to confirm (never the owner by itself)
+            if (! Schema::hasColumn('label_scans', 'suggested_user_id')) $table->unsignedBigInteger('suggested_user_id')->nullable()->after('match_why');
         });
         if (! Schema::hasTable('label_name_aliases')) {
             Schema::create('label_name_aliases', function (Blueprint $table) {
@@ -35,6 +37,7 @@ return new class extends Migration
         Schema::dropIfExists('label_name_aliases');
         Schema::table('label_scans', function (Blueprint $table) {
             if (Schema::hasColumn('label_scans', 'match_why')) $table->dropColumn('match_why');
+            if (Schema::hasColumn('label_scans', 'suggested_user_id')) $table->dropColumn('suggested_user_id');
         });
     }
 };

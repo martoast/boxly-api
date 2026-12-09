@@ -213,7 +213,7 @@ class AdminLabelScanController extends Controller
                 $package['recipient_name'] = $used ?? ($package['recipient_name'] ?? null);
                 // LIKELY keeps its one candidate as a suggestion for the card, never as the owner
                 $package['match_why'] = $match['why'];
-                if ($match['status'] === 'likely') { $likely = $match['user_id']; $match['user_id'] = null; }
+                if ($match['status'] === 'likely') { $package['suggested_user_id'] = $match['user_id']; $match['user_id'] = null; }
             } else {
                 $match = $matcher->match($package['recipient_name'] ?? null);
             }
@@ -229,7 +229,6 @@ class AdminLabelScanController extends Controller
                 'created_by'  => $request->user()->id,
                 'location'    => $location,
             ])->load('creator:id,name');
-            if (isset($likely)) { $row->setAttribute('suggested_user_id', $likely); unset($likely); } // response only: the card's first button
             $rows[] = $row;
         }
 
@@ -291,6 +290,7 @@ class AdminLabelScanController extends Controller
             $validated['match_status'] = $match['status'];
         }
         // NOT A CUSTOMER'S PACKAGE, said by a person at the scanner (not a customer / a return / staff): nobody, never asked about again
+        if (array_key_exists('user_id', $validated) || $dismiss) $validated['suggested_user_id'] = null; // a person decided
         if ($dismiss) {
             $validated['user_id'] = null;
             $validated['match_status'] = LabelScan::DISMISSED[$dismiss];
@@ -391,7 +391,7 @@ class AdminLabelScanController extends Controller
         $since = \Illuminate\Support\Carbon::parse($validated['since'])->utc();
         $until = isset($validated['until']) ? \Illuminate\Support\Carbon::parse($validated['until'])->utc() : now()->utc();
         $location = $validated['location'] ?? User::LOCATION_SAN_DIEGO;
-        $rows = LabelScan::with('user:id,name,phone,role')
+        $rows = LabelScan::with(['user:id,name,phone,role', 'suggested:id,name'])
             ->where('location', $location)
             // uploaded in the window, or held and cleared by a person in it (same row, same id: callers dedupe by id)
             ->where(fn ($q) => $q->where(fn ($w) => $w->where('created_at', '>', $since)->where('created_at', '<=', $until))
@@ -421,7 +421,9 @@ class AdminLabelScanController extends Controller
             }
             $u = $r->user;
             if (! $u || $u->role !== User::ROLE_CUSTOMER) {
-                $unmatched[] = $scan($r) + ['recipient_name' => $r->recipient_name, 'match_status' => $r->match_status ?? 'none'];
+                $unmatched[] = $scan($r) + ['recipient_name' => $r->recipient_name, 'match_status' => $r->match_status ?? 'none']
+                    // LIKELY: the one customer it could be (name only) — Erick confirms or says who it is
+                    + ($r->match_status === 'likely' && $r->suggested ? ['likely_customer' => ['id' => $r->suggested->id, 'name' => $r->suggested->name]] : []);
                 continue;
             }
             if (! preg_match('/^\+[1-9]\d{10,14}$/', (string) $u->phone)) {

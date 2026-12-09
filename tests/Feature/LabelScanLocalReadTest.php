@@ -69,6 +69,8 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $r = $this->upload([['tracking_number' => '1Z0101', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
         $this->assertSame(['likely', null, $jose->id, 'loose_only'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.suggested_user_id'), $r->json('data.0.match_why')]);
         $first = $r->json('data.0.id');
+        $feed = $this->actingAs($this->admin)->getJson('/label-scans/arrivals?since=' . urlencode(now()->subHour()->toIso8601String()))->json('data.unmatched');
+        $this->assertSame(['id' => $jose->id, 'name' => 'José Fernando García Menéndez'], $feed[0]['likely_customer'], 'Erick is asked to confirm José');
         $this->actingAs($this->admin)->postJson("/admin/label-scans/{$first}/candidates")->assertJsonPath('data.0.id', $jose->id);
         // a person confirms it: the name is remembered, the next label with it is SURE
         $this->actingAs($this->admin)->putJson("/admin/label-scans/{$first}", ['user_id' => $jose->id])->assertOk();
