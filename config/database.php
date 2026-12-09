@@ -95,6 +95,10 @@ return [
             'prefix_indexes' => true,
             'search_path' => 'public',
             'sslmode' => 'prefer',
+            // SPEED (2026-12-09): each request opened a new encrypted DB connection (~50–80 ms). The API's 8 long-lived web workers now
+            // keep ONE connection each (8 idle at most; the scheduler's short processes still close theirs). DB_PERSISTENT=false turns
+            // it off without a code change. A connection the database dropped is reopened by Laravel's lost-connection retry.
+            'options' => extension_loaded('pdo_pgsql') ? array_filter([PDO::ATTR_PERSISTENT => (bool) env('DB_PERSISTENT', true)]) : [],
         ],
 
         'sqlsrv' => [
