@@ -18,6 +18,7 @@
         </include>
     </source>
     <php>
+        <ini name="memory_limit" value="512M"/>
         <!-- Tests never reach the real catalog service (FillItemImageJob, the catalog proxy). -->
         <env name="CATALOG_API_URL" value=""/>
         <env name="APP_ENV" value="testing"/>

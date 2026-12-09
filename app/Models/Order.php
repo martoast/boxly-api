@@ -591,6 +591,19 @@ class Order extends Model
         return $query->where('status', $status);
     }
 
+    /**
+     * Orders that still owe money (the admin "Pago Pendiente" filter): not marked paid, and the boxes' prices (or the order's own
+     * box_price when it has no boxes) minus amount_paid is above zero. In SQL, so the list pages normally — the page used to fetch
+     * the newest 500 orders with everything and filter them in the browser (slow, and blind to older unpaid orders).
+     */
+    public function scopePendingPayment($query)
+    {
+        $total = 'CASE WHEN EXISTS (SELECT 1 FROM order_boxes ob WHERE ob.order_id = orders.id)'
+            . ' THEN (SELECT COALESCE(SUM(ob2.box_price), 0) FROM order_boxes ob2 WHERE ob2.order_id = orders.id)'
+            . ' ELSE COALESCE(orders.box_price, 0) END';
+        return $query->whereNull('orders.paid_at')->whereRaw("($total) - COALESCE(orders.amount_paid, 0) > 0");
+    }
+
     public function scopeForUser($query, $userId)
     {
         return $query->where('user_id', $userId);

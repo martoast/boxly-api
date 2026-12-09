@@ -39,6 +39,10 @@ class AdminOrderController extends Controller
             $query->status($request->status);
         }
 
+        if ($request->boolean('pending_payment')) {
+            $query->pendingPayment();
+        }
+
         if ($request->has('items_expected_by')) {
             $query->whereHas('items', function ($q) use ($request) {
                 $q->expectedBy($request->items_expected_by);
@@ -137,18 +141,10 @@ class AdminOrderController extends Controller
             }
         }
 
-        $orders = $query->latest()->get();
-
-        // Filter by pending payment if requested (calculated field)
-        if ($request->has('pending_payment') && $request->pending_payment) {
-            $orders = $orders->filter(function ($order) {
-                if ($order->paid_at) return false;
-                $totalPrice = $order->boxes->sum('box_price') ?: ($order->box_price ?? 0);
-                if ($totalPrice == 0) return false;
-                $pending = $totalPrice - ($order->amount_paid ?? 0);
-                return $pending > 0;
-            });
+        if ($request->boolean('pending_payment')) {
+            $query->pendingPayment(); // the same rule as the list, in SQL
         }
+        $orders = $query->latest()->get();
 
         $csv = "Order Number,Tracking Number,Customer,Email,Phone,Status,Items,Total Price,Amount Paid,Created\n";
         foreach ($orders as $order) {
