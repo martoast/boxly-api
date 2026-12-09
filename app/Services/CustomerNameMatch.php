@@ -79,6 +79,44 @@ class CustomerNameMatch
         return true;
     }
 
+    /**
+     * A LABEL'S NAME → its customer, from the phone's own reader (2026-12-08, local reader, no OpenAI): name_lines [{text, score,
+     * source: barcode_2d|ocr_anchor|ocr_line|ocr_join}] ranked + the best line. A 2D-barcode name is the only one used; else the
+     * best line; only if it names nobody, the top 8 lines — a match only when exactly ONE customer comes out of all of them
+     * (2+ different = ambiguous: the "¿De quién es?" card asks). Returns [the line used, ['status' => matched|ambiguous|none, 'user_id']].
+     */
+    public static function pickName(array $out, $customers = null): array
+    {
+        $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']); // loaded once for every line
+        $lines = array_values(array_filter(is_array($out['name_lines'] ?? null) ? $out['name_lines'] : [], fn ($l) => is_array($l) && is_string($l['text'] ?? null) && trim($l['text']) !== ''));
+        $best = is_string($out['name'] ?? null) ? trim($out['name']) : '';
+        $twoD = collect($lines)->firstWhere('source', 'barcode_2d');
+        if ($twoD) return [trim($twoD['text']), self::labelMatch($twoD['text'], $customers)];
+        $first = self::labelMatch($best, $customers);
+        if ($first['status'] !== 'none' || ! $lines) return [$best ?: null, $first];
+        $hits = [];
+        foreach (array_slice($lines, 0, 8) as $l) {
+            $m = self::labelMatch($l['text'], $customers);
+            if ($m['status'] === 'ambiguous') return [trim($l['text']), $m];
+            if ($m['status'] === 'matched') $hits[$m['user_id']] = trim($l['text']);
+        }
+        if (count($hits) === 1) return [reset($hits), ['status' => 'matched', 'user_id' => array_key_first($hits)]];
+        return [$best ?: null, ['status' => count($hits) ? 'ambiguous' : 'none', 'user_id' => null]];
+    }
+
+    /** The label rule for one line: a match only when exactly ONE customer passes strict AND no other customer passes loose. */
+    public static function labelMatch(?string $name, $customers = null): array
+    {
+        $name = self::stripLabelPrefix($name);
+        if ($name === '') return ['status' => 'none', 'user_id' => null];
+        $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']);
+        $strict = $customers->filter(fn ($u) => self::expectMatches($u, ['name' => $name]))->pluck('id')->all();
+        $loose = $customers->filter(fn ($u) => self::looseMatches($u, $name))->pluck('id')->all();
+        $all = array_values(array_unique(array_merge($strict, $loose)));
+        if (count($strict) === 1 && count($all) === 1) return ['status' => 'matched', 'user_id' => $strict[0]];
+        return ['status' => count($all) ? 'ambiguous' : 'none', 'user_id' => null];
+    }
+
     /** One written word against the customer's words (and the email's local part): sound-folded, a near-typo allowed. */
     public static function wordMatches(string $w, array $have, string $email): bool
     {

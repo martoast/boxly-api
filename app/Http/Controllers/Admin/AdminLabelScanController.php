@@ -157,6 +157,11 @@ class AdminLabelScanController extends Controller
             'packages.*.model_tracking_read'   => 'nullable|string|max:255',
             'packages.*.confidence'            => 'nullable|string|max:10',
             'packages.*.needs_check'           => 'nullable|boolean',
+            // the phone's own label reader (no OpenAI): ranked candidate lines for the recipient
+            'packages.*.name_lines'            => 'nullable|array|max:12',
+            'packages.*.name_lines.*.text'     => 'required|string|max:255',
+            'packages.*.name_lines.*.source'   => 'nullable|string|max:20',
+            'packages.*.name_lines.*.score'    => 'nullable|numeric',
         ]);
 
         // Where it was scanned: an employee's own warehouse; an admin says which, default Tijuana — that is where the
@@ -195,12 +200,21 @@ class AdminLabelScanController extends Controller
 
         $rows = [];
         $matcher = new LabelScanMatcher(); // the customer each label names (confident matches only)
+        $customers = null;
         foreach ($validated['packages'] as $i => $package) {
             if (isset($existing[$i])) {
                 $rows[] = $existing[$i];
                 continue;
             }
-            $match = $matcher->match($package['recipient_name'] ?? null);
+            // read on the phone (name_lines): the label rule — 2D name first, then the best line, then exactly one customer across the
+            // lines; two possible customers stay a question for the card. Otherwise (the old AI read) the old matcher.
+            if (! empty($package['name_lines'])) {
+                [$used, $match] = CustomerNameMatch::pickName(['name' => $package['recipient_name'] ?? null, 'name_lines' => $package['name_lines']], $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']));
+                $package['recipient_name'] = $used ?? ($package['recipient_name'] ?? null);
+            } else {
+                $match = $matcher->match($package['recipient_name'] ?? null);
+            }
+            unset($package['name_lines']);
             $rows[] = LabelScan::create([
                 ...$package,
                 'user_id'      => $match['user_id'],
