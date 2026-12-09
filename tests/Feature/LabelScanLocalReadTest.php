@@ -118,4 +118,17 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         // an anchor line that names someone decides before the whole label
         $this->assertSame($ana->id, CustomerNameMatch::pickName(['name_lines' => [$l('Ana Ruiz Lopez', 'prefix_line'), $l('Polet Mata Flores', 'full_label')]])[1]['user_id']);
     }
+
+    public function test_match_text_says_what_the_upload_would_decide_and_saves_nothing(): void
+    {
+        $polet = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores', 'phone' => '+526641234567']);
+        $before = LabelScan::count();
+        $r = $this->actingAs(User::factory()->createQuietly(['role' => 'admin']))->postJson('/admin/label-scans/match-text', ['passes' => [
+            ['name' => 'NWSDMA', 'name_lines' => [['text' => 'NWSDMA', 'source' => 'to_anchor']]],
+            ['name' => 'BOXLY POLET MATA FLORES', 'name_lines' => [['text' => 'BOXLY POLET MATA FLORES', 'source' => 'prefix_line']]],
+        ]])->assertOk();
+        $r->assertJsonPath('data.status', 'matched')->assertJsonPath('data.customer.id', $polet->id)->assertJsonPath('data.line', 'BOXLY POLET MATA FLORES');
+        $this->assertStringNotContainsString('6641234567', $r->getContent());
+        $this->assertSame($before, LabelScan::count());
+    }
 }

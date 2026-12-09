@@ -613,6 +613,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::post('/rematch', [AdminLabelScanController::class, 'rematch']);
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::put('/{labelScan}', [AdminLabelScanController::class, 'update']);
+            Route::post('/match-text', [AdminLabelScanController::class, 'matchText']);
             Route::post('/{labelScan}/candidates', [AdminLabelScanController::class, 'candidates']);
             Route::delete('/{labelScan}', [AdminLabelScanController::class, 'destroy']);
         });
@@ -695,6 +696,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::get('/stats', [AdminLabelScanController::class, 'stats']);
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::put('/{labelScan}', [AdminLabelScanController::class, 'update']);
+            Route::post('/match-text', [AdminLabelScanController::class, 'matchText']);
             Route::post('/{labelScan}/candidates', [AdminLabelScanController::class, 'candidates']);
             Route::delete('/{labelScan}', [AdminLabelScanController::class, 'destroy']);
         });

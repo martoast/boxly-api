@@ -370,6 +370,31 @@ class AdminLabelScanController extends Controller
         return response()->json(['success' => true, 'data' => array_slice(array_values($found), 0, 8)]);
     }
 
+    /**
+     * MATCH WITHOUT SAVING (2026-12-08, Alex's own iPhone test of the phone reader): POST /admin|employee/label-scans/match-text
+     * {passes: [{rotation?, name?, name_lines: [{text, score, source}]}]} → what the upload WOULD decide for the phone's text:
+     * {status: matched|likely|ambiguous|none, why, line, customer: {id, name} | null, candidates: [{id, name}]}. Names only.
+     */
+    public function matchText(Request $request)
+    {
+        $v = $request->validate([
+            'passes'                         => 'required|array|min:1|max:4',
+            'passes.*.name'                  => 'nullable|string|max:255',
+            'passes.*.name_lines'            => 'nullable|array|max:40',
+            'passes.*.name_lines.*.text'     => 'required|string|max:255',
+            'passes.*.name_lines.*.source'   => 'nullable|string|max:20',
+            'passes.*.name_lines.*.score'    => 'nullable|numeric',
+        ]);
+        $customers = User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']);
+        [$line, $m] = CustomerNameMatch::pickFromPasses($v['passes'], $customers);
+        $names = $customers->whereIn('id', array_filter(array_merge([$m['user_id']], $m['candidates'])))->pluck('name', 'id');
+        return response()->json(['success' => true, 'data' => [
+            'status' => $m['status'], 'why' => $m['why'], 'line' => $line,
+            'customer' => $m['user_id'] ? ['id' => $m['user_id'], 'name' => $names[$m['user_id']] ?? null] : null,
+            'candidates' => array_values(array_map(fn ($id) => ['id' => $id, 'name' => $names[$id] ?? null], array_slice($m['candidates'], 0, 8))),
+        ]]);
+    }
+
     /** Delete one package row (its photo stays in storage: another row from the same photo may use it). */
     public function destroy(Request $request, LabelScan $labelScan)
     {
