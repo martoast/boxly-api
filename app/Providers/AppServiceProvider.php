@@ -23,6 +23,11 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Date::use(CarbonImmutable::class);
+
+        // the customer finder's index follows the customer list: a saved / deleted customer or order makes the next match re-check it
+        $forget = fn () => app()->forgetInstance('customer-finder.at');
+        User::saved($forget); User::deleted($forget);
+        \App\Models\Order::saved($forget); \App\Models\Order::deleted($forget);
         
         ResetPassword::createUrlUsing(function (User $user, string $token) {
             return config('app.spa_url').'/reset-password?token='.$token;

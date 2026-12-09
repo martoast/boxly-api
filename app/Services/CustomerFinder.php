@@ -59,6 +59,11 @@ class CustomerFinder
      */
     public static function shared(): self
     {
+        // once per request (a scan matches up to 160 lines): the "has the list changed?" check runs at most once a minute per app
+        if (app()->bound('customer-finder.at') && time() - app('customer-finder.at') < 60 && app()->bound(app('customer-finder.key'))) {
+            return app(app('customer-finder.key'));
+        }
+        app()->instance('customer-finder.at', time());
         $v = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->selectRaw('COUNT(*) c, MAX(updated_at) u')->first();
         $o = \Illuminate\Support\Facades\Schema::hasTable('orders') ? \Illuminate\Support\Facades\DB::table('orders')->count() : 0;
         $key = 'customer-finder:v1:' . md5(($v->c ?? 0) . '|' . ($v->u ?? '') . '|' . $o);

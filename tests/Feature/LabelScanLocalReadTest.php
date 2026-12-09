@@ -66,7 +66,7 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
 
     public function test_three_tiers_and_a_person_confirmed_name_becomes_sure(): void
     {
-        $jose = User::factory()->createQuietly(['role' => 'customer', 'name' => 'José Fernando García Menéndez']);
+        $jose = User::factory()->createQuietly(['role' => 'customer', 'name' => 'José Fernando García Menéndez', 'street' => 'Av. Revolución', 'postal_code' => '22000']); // a real account
         $l = fn ($t) => [['text' => $t, 'score' => 0.9, 'source' => 'ocr_anchor']];
         // only José fits, but not strictly (second given name): LIKELY — a suggestion for the card, never the owner
         $r = $this->upload([['tracking_number' => '1Z0101', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
@@ -79,8 +79,15 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $this->actingAs($this->admin)->putJson("/admin/label-scans/{$first}", ['user_id' => $jose->id])->assertOk();
         $r = $this->upload([['tracking_number' => '1Z0102', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
         $this->assertSame(['matched', $jose->id, 'alias'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.match_why')]);
-        // a second Fernando Garcia signs up: the remembered name is a question again
-        User::factory()->createQuietly(['role' => 'customer', 'name' => 'Fernando Antonio Guevara Garcia']);
+        // a second Fernando Garcia signs up with an EMPTY account (no orders, no address): José, the real account, keeps the name
+        $guevara = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Fernando Antonio Guevara Garcia']);
+        app()->forgetInstance('customer-finder.at'); // createQuietly fires no model events
+        $r = $this->upload([['tracking_number' => '1Z0106', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
+        $this->assertSame(['matched', $jose->id], [$r->json('data.0.match_status'), $r->json('data.0.user_id')]);
+        // …but once he is a real customer too (an address), the remembered name is a question again
+        $guevara->forceFill(['street' => 'Calle 1', 'postal_code' => '22000'])->saveQuietly();
+        \Illuminate\Support\Facades\DB::table('users')->where('id', $guevara->id)->update(['updated_at' => now()->addSecond()]);
+        app()->forgetInstance('customer-finder.at');
         $r = $this->upload([['tracking_number' => '1Z0103', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
         $this->assertSame(['ambiguous', null], [$r->json('data.0.match_status'), $r->json('data.0.user_id')]);
         // …until people have confirmed it for José 3 times (and never for the other): then it is his again, without a tap
@@ -175,6 +182,7 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $this->assertSame(['matched', $old->id, 'same_person'], array_values(array_intersect_key(CustomerNameMatch::labelMatch('BOXLY SANDRA CASAS'), array_flip(['status', 'user_id', 'why']))));
         User::factory()->createQuietly(['role' => 'customer', 'name' => 'Erick Gómez', 'phone' => '+526640001616']);
         User::factory()->createQuietly(['role' => 'customer', 'name' => 'Erick Gomez', 'phone' => '+526640009056']);
+        app()->forgetInstance('customer-finder.at'); // createQuietly fires no model events
         $this->assertSame('ambiguous', CustomerNameMatch::labelMatch('BOXLY Erick Gomez')['status'], 'two people, two phones: ask');
     }
 }
