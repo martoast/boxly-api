@@ -25,6 +25,9 @@ class LabelScanTest extends LiveShoppingTestCase
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_11_25_000000_add_customer_match_to_label_scans.php', '--force' => true]);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_11_25_010000_add_cleared_at_to_label_scans.php', '--force' => true]);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_12_09_000000_label_match_confidence.php', '--force' => true]);
+        if (! \Illuminate\Support\Facades\Schema::hasTable('orders')) { // orders_for_label_match: the label matcher counts a customer's orders
+            \Illuminate\Support\Facades\Schema::create('orders', function ($t) { $t->id(); $t->foreignId('user_id'); $t->string('order_number')->nullable(); $t->string('status')->nullable(); $t->timestamps(); });
+        }
         Storage::fake('spaces');
     }
 

@@ -18,6 +18,9 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         foreach (['2026_04_29_000007_add_team_to_users.php', '2026_10_07_000000_create_label_scans_table.php', '2026_04_30_000000_create_personal_access_tokens_table.php', '2026_10_09_000000_add_warehouse_locations.php', '2026_11_25_000000_add_customer_match_to_label_scans.php', '2026_11_25_010000_add_cleared_at_to_label_scans.php', '2026_12_09_000000_label_match_confidence.php'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/{$m}", '--force' => true]);
         }
+        if (! \Illuminate\Support\Facades\Schema::hasTable('orders')) { // orders_for_label_match: the label matcher counts a customer's orders
+            \Illuminate\Support\Facades\Schema::create('orders', function ($t) { $t->id(); $t->foreignId('user_id'); $t->string('order_number')->nullable(); $t->string('status')->nullable(); $t->timestamps(); });
+        }
         Storage::fake('spaces');
     }
 
@@ -162,5 +165,16 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $held = $this->actingAs($this->admin)->getJson('/label-scans/arrivals?since=' . urlencode(now()->subHour()->toIso8601String()))->json('data.needs_check');
         $this->assertSame([['printed_tracking', $polet->id, 'Polet Mata Flores'], ['no_tracking', $polet->id, 'Polet Mata Flores']],
             array_map(fn ($h) => [$h['needs_check_reason'], $h['customer']['id'], $h['customer']['name']], $held));
+    }
+
+    public function test_one_person_with_two_accounts_gets_the_main_one_different_people_are_asked(): void
+    {
+        $old = User::factory()->createQuietly(['role' => 'customer', 'name' => 'SANDRA CASAS', 'phone' => '+526641117719']);
+        $new = User::factory()->createQuietly(['role' => 'customer', 'name' => 'SANDRA CASAS', 'phone' => '6641117719']);
+        \DB::table('orders')->insert(array_map(fn ($i) => ['user_id' => $old->id, 'order_number' => "S{$i}", 'status' => 'shipped', 'created_at' => now(), 'updated_at' => now()], range(1, 3)));
+        $this->assertSame(['matched', $old->id, 'same_person'], array_values(array_intersect_key(CustomerNameMatch::labelMatch('BOXLY SANDRA CASAS'), array_flip(['status', 'user_id', 'why']))));
+        User::factory()->createQuietly(['role' => 'customer', 'name' => 'Erick Gómez', 'phone' => '+526640001616']);
+        User::factory()->createQuietly(['role' => 'customer', 'name' => 'Erick Gomez', 'phone' => '+526640009056']);
+        $this->assertSame('ambiguous', CustomerNameMatch::labelMatch('BOXLY Erick Gomez')['status'], 'two people, two phones: ask');
     }
 }

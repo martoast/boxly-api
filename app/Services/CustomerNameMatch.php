@@ -90,7 +90,7 @@ class CustomerNameMatch
      */
     public static function pickName(array $out, $customers = null, ?array $aliases = null): array
     {
-        $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']); // loaded once for every line
+        $customers ??= self::customers(); // loaded once for every line
         $lines = array_values(array_filter(is_array($out['name_lines'] ?? null) ? $out['name_lines'] : [], fn ($l) => is_array($l) && is_string($l['text'] ?? null) && trim($l['text']) !== ''));
         $best = is_string($out['name'] ?? null) ? trim($out['name']) : '';
         if (! $lines) return [$best ?: null, self::labelMatch($best, $customers, $aliases)];
@@ -128,7 +128,7 @@ class CustomerNameMatch
      */
     public static function pickFromPasses(array $passes, $customers = null, ?array $aliases = null): array
     {
-        $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']);
+        $customers ??= self::customers();
         $first = null;
         foreach (array_slice($passes, 0, 4) as $p) {
             $r = self::pickName(is_array($p) ? $p : [], $customers, $aliases);
@@ -159,14 +159,20 @@ class CustomerNameMatch
     {
         $name = self::stripLabelPrefix($name);
         if ($name === '') return self::result('none', null, 'none');
-        $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']);
+        $customers ??= self::customers();
         $strict = $customers->filter(fn ($u) => self::expectMatches($u, ['name' => $name]))->pluck('id')->all();
         $loose = $customers->filter(fn ($u) => self::looseMatches($u, $name))->pluck('id')->all();
         $all = array_values(array_unique(array_merge($strict, $loose)));
+        // ONE PERSON, TWO ACCOUNTS (Alex 2026-12-08: "it should just get one of the two"): every candidate shares one phone → their
+        // main account (most orders). Different phones = different people (two Fernando Garcias, two Erick Gómez) → still asked.
+        if (count($all) >= 2 && ($main = self::samePerson($all, $customers))) {
+            return $strict ? self::result('matched', $main, 'same_person', $all) : self::result('likely', $main, 'same_person', $all);
+        }
         $key = self::aliasKey($name);
         $rows = $aliases !== null ? array_map(fn ($id) => ['user_id' => (int) $id, 'count' => 1], $aliases[$key] ?? [])
             : \App\Models\LabelNameAlias::where('name_key', $key)->get(['user_id', 'count'])->map(fn ($r) => ['user_id' => (int) $r->user_id, 'count' => (int) $r->count])->all();
         $alias = array_values(array_unique(array_column($rows, 'user_id')));
+        if (count($alias) >= 2 && ($main = self::samePerson($alias, $customers))) $alias = [$main]; // remembered for both accounts of one person
         // a remembered name: one customer only, at least two words, and nobody else could also be it now — or, when another customer
         // could (two Fernando Garcias), people confirmed it for this one at least 3 times and never for anyone else (Alex 2026-12-08:
         // the Fernando Garcia who gets the packages should not need a tap every time)
@@ -183,9 +189,30 @@ class CustomerNameMatch
                 return $h && self::wordMatches($w[0], [$h[0]], '') && count(array_filter(array_slice($w, 1), fn ($x) => self::wordMatches($x, $h, ''))) >= 1;
             })->pluck('id')->all();
             if (count($partial) === 1) return self::result('likely', $partial[0], 'partial_only', $partial);
+            if (count($partial) >= 2 && ($main = self::samePerson($partial, $customers))) return self::result('likely', $main, 'same_person', $partial);
             if (count($partial) >= 2) return self::result('ambiguous', null, 'ambiguous', $partial);
         }
         return self::result('none', null, 'none');
+    }
+
+    /** The customer list every label match uses: id, name, phone and how many orders (to pick one person's main account). */
+    public static function customers()
+    {
+        return User::where('role', User::ROLE_CUSTOMER)->withCount('orders')->get(['id', 'name', 'phone']);
+    }
+
+    /**
+     * These accounts are ONE person when they all share one phone number (last 10 digits): returns the main account — most orders,
+     * then the newest. On the 2026-12-08 data every duplicate pair (Sandra Casas, Fernanda Melo, Christopher Ventura, Gustavo Montiel,
+     * Miguel Fajardo ×3) shares a phone and every pair of different people does not. Null otherwise.
+     */
+    public static function samePerson(array $ids, $customers): ?int
+    {
+        $group = $customers->whereIn('id', $ids)->values();
+        if ($group->count() < 2 || $group->count() !== count(array_unique($ids))) return null;
+        $phones = $group->map(fn ($u) => substr(preg_replace('/\D+/', '', (string) $u->phone), -10))->unique()->values();
+        if ($phones->count() !== 1 || strlen((string) $phones[0]) !== 10) return null;
+        return (int) $group->sortBy([['orders_count', 'desc'], ['id', 'desc']])->first()->id;
     }
 
     private static function result(string $status, ?int $userId, string $why, array $candidates = []): array

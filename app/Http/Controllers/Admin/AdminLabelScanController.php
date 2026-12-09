@@ -217,7 +217,7 @@ class AdminLabelScanController extends Controller
             // lines; two possible customers stay a question for the card. Otherwise (the old AI read) the old matcher.
             if (! empty($package['name_lines']) || ! empty($package['passes'])) {
                 $passes = ! empty($package['passes']) ? $package['passes'] : [['name' => $package['recipient_name'] ?? null, 'name_lines' => $package['name_lines']]];
-                [$used, $match] = CustomerNameMatch::pickFromPasses($passes, $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']));
+                [$used, $match] = CustomerNameMatch::pickFromPasses($passes, $customers ??= CustomerNameMatch::customers());
                 $package['recipient_name'] = $used ?? ($package['recipient_name'] ?? null);
                 // LIKELY keeps its one candidate as a suggestion for the card, never as the owner
                 $package['match_why'] = $match['why'];
@@ -385,7 +385,7 @@ class AdminLabelScanController extends Controller
             'passes.*.name_lines.*.source'   => 'nullable|string|max:20',
             'passes.*.name_lines.*.score'    => 'nullable|numeric',
         ]);
-        $customers = User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']);
+        $customers = CustomerNameMatch::customers();
         [$line, $m] = CustomerNameMatch::pickFromPasses($v['passes'], $customers);
         $names = $customers->whereIn('id', array_filter(array_merge([$m['user_id']], $m['candidates'])))->pluck('name', 'id');
         return response()->json(['success' => true, 'data' => [
