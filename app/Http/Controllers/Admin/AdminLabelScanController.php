@@ -481,7 +481,12 @@ class AdminLabelScanController extends Controller
         foreach ($rows as $r) {
             if (in_array($r->match_status, LabelScan::DISMISSED, true)) continue; // a person said: not a customer's package
             if ($r->needs_check) {
-                $held[] = $scan($r) + ['recipient_name' => $r->recipient_name, 'user_id' => $r->user_id];
+                // WHY it is held (2026-12-08, the phone reader): no tracking number at all; a number read off the PRINT (no barcode
+                // carried it — a UPS / OnTrac / LaserShip print can be misread and still look valid); or the old generic check
+                $inBarcodes = $r->tracking_number && collect($r->barcodes ?? [])->contains(fn ($b) => is_string($b) && stripos($b, (string) $r->tracking_number) !== false);
+                $held[] = $scan($r) + ['recipient_name' => $r->recipient_name, 'user_id' => $r->user_id,
+                    'customer' => $r->user && $r->user->role === User::ROLE_CUSTOMER ? ['id' => $r->user->id, 'name' => $r->user->name] : null,
+                    'needs_check_reason' => ! $r->tracking_number ? 'no_tracking' : (! $inBarcodes ? 'printed_tracking' : 'check')];
                 continue;
             }
             $u = $r->user;

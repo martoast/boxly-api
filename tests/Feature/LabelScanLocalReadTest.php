@@ -142,4 +142,17 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $this->actingAs($admin)->get('/admin/label-scans/reader-model/evil.php')->assertNotFound();
         $this->actingAs(User::factory()->createQuietly(['role' => 'customer']))->get('/admin/label-scans/reader-model/rec.onnx')->assertForbidden();
     }
+
+    public function test_held_rows_say_why_and_who(): void
+    {
+        $polet = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores', 'phone' => '+526641234567']);
+        $l = [['text' => 'BOXLY POLET MATA FLORES', 'score' => 0.9, 'source' => 'prefix_line']];
+        $this->upload([
+            ['tracking_number' => '1Z0476YW0311547859', 'carrier' => 'ups', 'recipient_name' => 'BOXLY POLET MATA FLORES', 'name_lines' => $l, 'barcodes' => [], 'needs_check' => true], // printed
+            ['tracking_number' => null, 'recipient_name' => 'BOXLY POLET MATA FLORES', 'name_lines' => $l, 'needs_check' => true], // nothing
+        ])->assertCreated();
+        $held = $this->actingAs($this->admin)->getJson('/label-scans/arrivals?since=' . urlencode(now()->subHour()->toIso8601String()))->json('data.needs_check');
+        $this->assertSame([['printed_tracking', $polet->id, 'Polet Mata Flores'], ['no_tracking', $polet->id, 'Polet Mata Flores']],
+            array_map(fn ($h) => [$h['needs_check_reason'], $h['customer']['id'], $h['customer']['name']], $held));
+    }
 }
