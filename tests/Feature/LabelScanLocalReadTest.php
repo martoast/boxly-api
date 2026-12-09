@@ -61,7 +61,7 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         [$used, $m] = CustomerNameMatch::pickName(['name' => 'Polet Mata Flores', 'name_lines' => [$l('Ana Ruiz Lopez', 'barcode_2d')]]);
         $this->assertSame(['Ana Ruiz Lopez', 'matched', $ana->id, '2d'], [$used, $m['status'], $m['user_id'], $m['why']], 'the 2D name wins');
         $this->assertSame('ambiguous', CustomerNameMatch::pickName(['name' => 'SAN YSIDRO', 'name_lines' => [$l('Polet Mata Flores'), $l('Ana Ruiz Lopez')]])[1]['status'], 'two customers across lines: ask');
-        $this->assertSame(['matched', $polet->id, 'strict'], array_values(array_intersect_key(CustomerNameMatch::pickName(['name' => 'BOXLY Polet Mata Flores'])[1], array_flip(['status', 'user_id', 'why'])))); 
+        $this->assertSame(['matched', $polet->id, 'name'], array_values(array_intersect_key(CustomerNameMatch::pickName(['name' => 'BOXLY Polet Mata Flores'])[1], array_flip(['status', 'user_id', 'why'])))); 
     }
 
     public function test_three_tiers_and_a_person_confirmed_name_becomes_sure(): void
@@ -70,7 +70,7 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $l = fn ($t) => [['text' => $t, 'score' => 0.9, 'source' => 'ocr_anchor']];
         // only José fits, but not strictly (second given name): LIKELY — a suggestion for the card, never the owner
         $r = $this->upload([['tracking_number' => '1Z0101', 'recipient_name' => 'BOXLY Fernando Garcia', 'name_lines' => $l('BOXLY Fernando Garcia')]])->assertCreated();
-        $this->assertSame(['likely', null, $jose->id, 'loose_only'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.suggested_user_id'), $r->json('data.0.match_why')]);
+        $this->assertSame(['likely', null, $jose->id, 'suggested'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.suggested_user_id'), $r->json('data.0.match_why')]);
         $first = $r->json('data.0.id');
         $feed = $this->actingAs($this->admin)->getJson('/label-scans/arrivals?since=' . urlencode(now()->subHour()->toIso8601String()))->json('data.unmatched');
         $this->assertSame(['id' => $jose->id, 'name' => 'José Fernando García Menéndez'], $feed[0]['likely_customer'], 'Erick is asked to confirm José');

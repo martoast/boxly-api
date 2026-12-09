@@ -98,7 +98,7 @@ class CustomerNameMatch
         $twoD = collect($lines)->first(fn ($l) => in_array($src($l), ['barcode_2d', '2d'], true));
         if ($twoD) {
             $m = self::labelMatch($twoD['text'], $customers, $aliases);
-            return [trim($twoD['text']), $m['status'] === 'matched' && $m['why'] === 'strict' ? ['why' => '2d'] + $m : $m];
+            return [trim($twoD['text']), $m['status'] === 'matched' && in_array($m['why'], ['strict', 'name'], true) ? ['why' => '2d'] + $m : $m];
         }
         foreach ($lines as $l) {
             if (! in_array($src($l), ['to_anchor', 'ocr_anchor', 'prefix_line'], true)) continue;
@@ -214,24 +214,17 @@ class CustomerNameMatch
                 elseif ($p !== '' && str_contains($p, $d)) $scores[$u->id] = 5;
             }
         } else {
+            // a name: the same confusion-proof retrieval the label matcher uses (CustomerFinder), best first; only this list's customers
+            $in = array_flip($customers->pluck('id')->all());
+            foreach (CustomerFinder::shared()->rank($q, max($limit, 20)) as $i => [$score, $u]) if (isset($in[$u['id']])) $scores[$u['id']] = 100 - $i;
+            // + the start of a name typed in the admin search box ("fab pe"): words that begin customer words, any order
             $words = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii(self::stripLabelPrefix($q))), -1, PREG_SPLIT_NO_EMPTY), fn ($w) => $w !== 'boxly'));
-            if (! $words) return [];
-            foreach ($customers as $u) {
+            if ($words) foreach ($customers as $u) {
+                if (isset($scores[$u->id])) continue;
                 $have = preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
-                if (! $have) continue;
-                for ($i = 0, $n = count($have); $i + 1 < $n; $i++) $have[] = $have[$i] . $have[$i + 1]; // "mataflores"
-                $total = 0;
-                foreach ($words as $w) {
-                    $best = 0;
-                    foreach ($have as $h) {
-                        if ($h === $w) { $best = 3; break; }
-                        if (str_starts_with($h, $w)) $best = max($best, 2);
-                        elseif ($best < 1 && strlen($w) >= 3 && (self::fold($h) === self::fold($w) || (strlen($w) >= 4 && self::wordMatches($w, [$h], '')))) $best = 1;
-                    }
-                    if (! $best) { $total = 0; break; }
-                    $total += $best;
-                }
-                if ($total) $scores[$u->id] = $total;
+                $all = true;
+                foreach ($words as $w) { $hit = false; foreach ($have as $h) if (str_starts_with($h, $w)) { $hit = true; break; } if (! $hit) { $all = false; break; } }
+                if ($all) $scores[$u->id] = 50;
             }
         }
         arsort($scores);
@@ -259,43 +252,28 @@ class CustomerNameMatch
     {
         $name = self::stripLabelPrefix($name);
         if ($name === '') return self::result('none', null, 'none');
-        $customers ??= self::customers();
-        // only customers who could possibly match (see pool()): the first written word, and the second (both must match in every rule
-        // but box prep's "one unsaved last surname", which needs 3+ words — the 2nd is never that last one)
-        $want = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii($name)), -1, PREG_SPLIT_NO_EMPTY), fn ($w) => strlen($w) > 2 && ! in_array($w, ['boxly', 'del', 'las', 'los'], true)));
-        $cands = $want ? self::pool($customers, array_slice($want, 0, 2)) : collect();
-        $strict = $cands->filter(fn ($u) => self::expectMatches($u, ['name' => $name]))->pluck('id')->all();
-        $loose = $cands->filter(fn ($u) => self::looseMatches($u, $name))->pluck('id')->all();
-        $all = array_values(array_unique(array_merge($strict, $loose)));
-        // ONE PERSON, TWO ACCOUNTS (Alex 2026-12-08: "it should just get one of the two"): every candidate shares one phone → their
-        // main account (most orders). Different phones = different people (two Fernando Garcias, two Erick Gómez) → still asked.
-        if (count($all) >= 2 && ($main = self::samePerson($all, $customers))) {
-            return $strict ? self::result('matched', $main, 'same_person', $all) : self::result('likely', $main, 'same_person', $all);
-        }
+        // WHO the name can be, never stopped by a confusion, and how sure (CustomerFinder: measured on the 185 gold labels)
+        $found = CustomerFinder::shared()->decide($name);
+        // a name a PERSON already confirmed: one customer only, 2+ words, and no other plausible customer now — or confirmed 3+ times
+        // (the frequent one of two same-name customers should not need a tap every time)
         $key = self::aliasKey($name);
         $rows = $aliases !== null ? ($aliases[$key] ?? []) : (self::aliasRows([$key])[$key] ?? []);
         $alias = array_values(array_unique(array_column($rows, 'user_id')));
-        if (count($alias) >= 2 && ($main = self::samePerson($alias, $customers))) $alias = [$main]; // remembered for both accounts of one person
-        // a remembered name: one customer only, at least two words, and nobody else could also be it now — or, when another customer
-        // could (two Fernando Garcias), people confirmed it for this one at least 3 times and never for anyone else (Alex 2026-12-08:
-        // the Fernando Garcia who gets the packages should not need a tap every time)
-        $confirmed = count($alias) === 1 ? (int) array_sum(array_column($rows, 'count')) : 0;
-        if (count($alias) === 1 && str_word_count($key) >= 2 && (! array_diff($all, $alias) || $confirmed >= 3)) return self::result('matched', $alias[0], 'alias', $alias);
-        if (count($strict) === 1 && count($all) === 1) return self::result('matched', $strict[0], 'strict', $all);
-        if (count($all) >= 2 || count($alias) >= 2) return self::result('ambiguous', null, 'ambiguous', array_values(array_unique(array_merge($all, $alias))));
-        if (count($all) === 1) return self::result('likely', $all[0], 'loose_only', $all);
-        // weaker: the first name and one more written word — shown to confirm only when it is the ONLY such customer
-        $w = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii($name)), -1, PREG_SPLIT_NO_EMPTY), fn ($x) => strlen($x) > 2));
-        if (count($w) >= 2) {
-            $partial = self::pool($customers, [$w[0]])->filter(function ($u) use ($w) {
-                $h = preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
-                return $h && self::wordMatches($w[0], [$h[0]], '') && count(array_filter(array_slice($w, 1), fn ($x) => self::wordMatches($x, $h, ''))) >= 1;
-            })->pluck('id')->all();
-            if (count($partial) === 1) return self::result('likely', $partial[0], 'partial_only', $partial);
-            if (count($partial) >= 2 && ($main = self::samePerson($partial, $customers))) return self::result('likely', $main, 'same_person', $partial);
-            if (count($partial) >= 2) return self::result('ambiguous', null, 'ambiguous', $partial);
+        $finder = CustomerFinder::shared();
+        if (count($alias) >= 2) { // remembered for two accounts of one person (one phone): their main one
+            $us = array_filter(array_map(fn ($id) => $finder->user($id), $alias));
+            if (count($us) === count($alias) && count(array_unique(array_column($us, 'phone10'))) === 1 && strlen((string) reset($us)['phone10']) === 10) {
+                usort($us, fn ($a, $b) => $b['orders'] <=> $a['orders'] ?: $b['id'] <=> $a['id']);
+                $alias = [$us[0]['id']];
+            }
         }
-        return self::result('none', null, 'none');
+        $confirmed = count($alias) === 1 ? (int) array_sum(array_column($rows, 'count')) : 0;
+        $others = array_diff($found['status'] === 'none' ? [] : $found['candidates'], $alias);
+        if (count($alias) === 1 && str_word_count($key) >= 2 && ($confirmed >= 3 || ! $others || $found['user_id'] === $alias[0])) {
+            return self::result('matched', $alias[0], 'alias', array_values(array_unique(array_merge($alias, $found['candidates']))));
+        }
+        if (count($alias) >= 2) return self::result('ambiguous', null, 'ambiguous', array_values(array_unique(array_merge($alias, $found['candidates']))));
+        return self::result($found['status'], $found['user_id'], $found['why'], $found['candidates']);
     }
 
     /** The customer list every label match uses: id, name, phone and how many orders (to pick one person's main account). */

@@ -342,18 +342,11 @@ class AdminLabelScanController extends Controller
         } else {
             $name = CustomerNameMatch::stripLabelPrefix($labelScan->recipient_name);
             if ($labelScan->user_id) $add($customers->where('id', $labelScan->user_id), 'current');
-            // what the matcher would say now (an alias a person confirmed since, a likely one): first
-            $now = CustomerNameMatch::labelMatch($name, $customers);
+            if ($labelScan->suggested_user_id) $add($customers->where('id', $labelScan->suggested_user_id), 'suggested');
+            // what the matcher says now (an alias a person confirmed since, a clear suggestion), then everyone the name could be, best first
+            $now = CustomerNameMatch::labelMatch($name);
             if ($now['user_id']) $add($customers->where('id', $now['user_id']), $now['why']);
-            if ($name !== '') {
-                $add($customers->filter(fn ($u) => CustomerNameMatch::expectMatches($u, ['name' => $name])), 'name');
-                $add($customers->filter(fn ($u) => CustomerNameMatch::looseMatches($u, $name)), 'name_order');
-                $w = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii($name)), -1, PREG_SPLIT_NO_EMPTY), fn ($x) => strlen($x) > 2 && $x !== 'boxly'));
-                if (count($w) >= 2) $add($customers->filter(function ($u) use ($w) {
-                    $h = preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
-                    return $h && CustomerNameMatch::wordMatches($w[0], [$h[0]], '') && count(array_filter(array_slice($w, 1), fn ($x) => CustomerNameMatch::wordMatches($x, $h, ''))) >= 1;
-                }), 'partial');
-            }
+            foreach (\App\Services\CustomerFinder::shared()->rank($name, 8) as [$score, $u]) $add($customers->where('id', $u['id']), 'name');
         }
 
         return response()->json(['success' => true, 'data' => array_slice(array_values($found), 0, 8)]);
