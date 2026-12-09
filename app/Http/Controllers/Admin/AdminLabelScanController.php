@@ -401,7 +401,7 @@ class AdminLabelScanController extends Controller
      * POST /admin/label-scans/reader-model {name, file} (admin) stores one; GET /admin|employee/label-scans/reader-model/{name}
      * streams it (the phone caches it after the first load).
      */
-    const READER_FILES = ['det.onnx', 'rec.onnx', 'dict.txt'];
+    const READER_FILES = ['det.onnx', 'cls.onnx', 'rec.onnx', 'dict.txt'];
 
     public function storeReaderModel(Request $request)
     {
