@@ -69,6 +69,19 @@ class LabelScanShadowTest extends LiveShoppingTestCase
         Http::assertSent(fn ($r) => $r->hasHeader('Authorization', 'Bearer tok') && $r['image_url'] === 'https://x/y.jpg');
     }
 
+    public function test_name_lines_2d_first_then_best_then_exactly_one_customer_across_lines(): void
+    {
+        $polet = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores']);
+        $ana = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Ana Ruiz Lopez']);
+        $l = fn ($t, $src = 'ocr_line') => ['text' => $t, 'score' => 0.5, 'source' => $src];
+        $this->assertSame(['Ana Ruiz Lopez', ['status' => 'matched', 'user_id' => $ana->id]],
+            ShadowReadLabelScanJob::pickName(['name' => 'Polet Mata Flores', 'name_lines' => [$l('Ana Ruiz Lopez', 'barcode_2d')]]), 'the 2D name wins');
+        $this->assertSame(['BOXLY Polet Mata Flores', ['status' => 'matched', 'user_id' => $polet->id]],
+            ShadowReadLabelScanJob::pickName(['name' => 'Reference Codes', 'name_lines' => [$l('Reference Codes'), $l('BOXLY Polet Mata Flores')]]), 'best line names nobody: one customer across the lines');
+        $this->assertSame('ambiguous', ShadowReadLabelScanJob::pickName(['name' => 'SAN YSIDRO', 'name_lines' => [$l('Polet Mata Flores'), $l('Ana Ruiz Lopez')]])[1]['status'], 'two customers across lines: ask');
+        $this->assertSame('none', ShadowReadLabelScanJob::pickName(['name' => null])[1]['status']);
+    }
+
     public function test_the_report_counts_only_people_as_truth_and_lists_disagreements(): void
     {
         $p = User::factory()->createQuietly(['role' => 'customer', 'name' => 'P Q']);

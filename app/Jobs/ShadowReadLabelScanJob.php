@@ -18,8 +18,10 @@ use Illuminate\Support\Facades\Http;
  * the label rule (strict + loose: two possible customers = ambiguous, never a pick). Stored on the row's shadow_* columns only —
  * nothing acts on them. Off unless LABEL_READER_SHADOW=true and a URL is set. Never throws.
  *
- * Reader contract: POST {url} {image_url, barcodes[]} (Bearer token) → {name: string|null, tracking: string|null,
- * carrier: string|null, model: string|null, ms: int|null}.
+ * Reader contract: POST {url} {image_url, barcodes[]} (Bearer token) → {name: string|null, name_lines: [{text, score, source:
+ * barcode_2d|ocr_anchor|ocr_line|ocr_join}] (ranked, optional), tracking, carrier, tracking_source, model, ms}.
+ * Name rule (Neon, B2): a 2D-barcode name is the only one used; else `name` first; only if it names nobody, every line — and a
+ * match only when exactly ONE customer comes out of all of them (2+ different = ambiguous: the card asks).
  */
 class ShadowReadLabelScanJob implements ShouldQueue
 {
@@ -53,8 +55,7 @@ class ShadowReadLabelScanJob implements ShouldQueue
             $scan->forceFill(['shadow_status' => 'failed', 'shadow_model' => substr($e->getMessage(), 0, 60), 'shadow_at' => now()])->saveQuietly();
             return;
         }
-        $name = is_string($out['name'] ?? null) ? trim($out['name']) : null;
-        $match = self::labelMatch($name);
+        [$name, $match] = self::pickName($out);
         $scan->forceFill([
             'shadow_name' => $name !== '' ? $name : null,
             'shadow_customer_id' => $match['user_id'],
@@ -65,6 +66,25 @@ class ShadowReadLabelScanJob implements ShouldQueue
             'shadow_model' => isset($out['model']) ? substr((string) $out['model'], 0, 60) : null,
             'shadow_at' => now(),
         ])->saveQuietly();
+    }
+
+    /** The reader's name lines → [the line used, match] under the rule in the class comment. */
+    public static function pickName(array $out): array
+    {
+        $lines = array_values(array_filter(is_array($out['name_lines'] ?? null) ? $out['name_lines'] : [], fn ($l) => is_array($l) && is_string($l['text'] ?? null) && trim($l['text']) !== ''));
+        $best = is_string($out['name'] ?? null) ? trim($out['name']) : '';
+        $twoD = collect($lines)->firstWhere('source', 'barcode_2d');
+        if ($twoD) return [trim($twoD['text']), self::labelMatch($twoD['text'])];
+        $first = self::labelMatch($best);
+        if ($first['status'] !== 'none' || ! $lines) return [$best ?: null, $first];
+        $hits = [];
+        foreach (array_slice($lines, 0, 8) as $l) {
+            $m = self::labelMatch($l['text']);
+            if ($m['status'] === 'ambiguous') return [trim($l['text']), $m];
+            if ($m['status'] === 'matched') $hits[$m['user_id']] = trim($l['text']);
+        }
+        if (count($hits) === 1) return [reset($hits), ['status' => 'matched', 'user_id' => array_key_first($hits)]];
+        return [$best ?: null, ['status' => count($hits) ? 'ambiguous' : 'none', 'user_id' => null]];
     }
 
     /** The label rule: a match only when exactly ONE customer passes strict AND no other customer passes loose. */
