@@ -35,6 +35,7 @@ class AdminCustomerController extends Controller
             $query->where('created_at', '<=', $request->input('registered_before'));
         }
 
+        $fuzzy = [];
         if ($request->has('search')) {
             $search = $request->search;
             // Digits-only version of the search term, so a phone typed with
@@ -74,6 +75,10 @@ class AdminCustomerController extends Controller
 
         $total = $query->count();
 
+        // a search lists the best matches first (exact names, then starts of words, then typos), the rest by newest
+        if (! empty($fuzzy)) {
+            $query->orderByRaw('CASE id ' . implode(' ', array_map(fn ($i, $id) => 'WHEN ' . (int) $id . ' THEN ' . $i, array_keys($fuzzy), $fuzzy)) . ' ELSE ' . count($fuzzy) . ' END');
+        }
         $customers = $query->latest()->paginate($perPage);
 
         return response()->json([

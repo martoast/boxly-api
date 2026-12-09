@@ -110,6 +110,7 @@ class CustomerMatchTest extends LiveShoppingTestCase
         $admin = User::factory()->createQuietly(['role' => 'admin']);
         $ids = fn ($q) => array_column($this->actingAs($admin)->getJson('/admin/customers?search=' . urlencode($q))->assertOk()->json('data.data'), 'id');
         $this->assertContains($fab->id, $ids('fabyola'));
+        $this->assertSame($fab->id, $ids('fabiola perez')[0], 'the best match is listed first, not the newest account');
         $this->assertContains($fab->id, $ids('perez fabiola'));
         $this->assertContains($polet->id, $ids('polet@x.com'));
     }
