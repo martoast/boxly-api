@@ -22,7 +22,8 @@ class AdminOrderItemController extends Controller
 
         $perPage = $request->input('per_page') ?? $request->input('limit') ?? 20;
 
-        $query = OrderItem::with(['order.user']);
+        // order.boxes too: each order's total_box_weight then adds up loaded boxes instead of one query per row (2026-12-09)
+        $query = OrderItem::with(['order.user', 'order.boxes']);
 
         // Filter by status (arrived/pending)
         if ($request->has('status')) {
@@ -177,7 +178,7 @@ class AdminOrderItemController extends Controller
 
         $perPage = $request->input('per_page') ?? $request->input('limit') ?? 50;
 
-        $query = OrderItem::with(['order.user'])
+        $query = OrderItem::with(['order.user', 'order.boxes'])
             ->where('arrived', false);
 
         // Filter by tracking number
@@ -316,7 +317,7 @@ class AdminOrderItemController extends Controller
 
         $perPage = $request->input('per_page') ?? $request->input('limit') ?? 50;
 
-        $query = OrderItem::with(['order.user'])
+        $query = OrderItem::with(['order.user', 'order.boxes'])
             ->where('arrived', true)
             ->whereNull('weight')
             ->oldest('arrived_at');
@@ -344,7 +345,7 @@ class AdminOrderItemController extends Controller
 
         $perPage = $request->input('per_page') ?? $request->input('limit') ?? 50;
 
-        $query = OrderItem::with(['order.user'])
+        $query = OrderItem::with(['order.user', 'order.boxes'])
             ->where('arrived', false)
             ->whereDate('estimated_delivery_date', today())
             ->orderBy('estimated_delivery_date', 'asc');
@@ -372,7 +373,7 @@ class AdminOrderItemController extends Controller
 
         $perPage = $request->input('per_page') ?? $request->input('limit') ?? 50;
 
-        $query = OrderItem::with(['order.user'])
+        $query = OrderItem::with(['order.user', 'order.boxes'])
             ->overdue()
             ->orderBy('estimated_delivery_date', 'asc');
 
@@ -400,7 +401,7 @@ class AdminOrderItemController extends Controller
         $perPage = $request->input('per_page') ?? $request->input('limit') ?? 50;
         $days = $request->get('days', 3);
 
-        $query = OrderItem::with(['order.user'])
+        $query = OrderItem::with(['order.user', 'order.boxes'])
             ->arrivingSoon($days)
             ->orderBy('estimated_delivery_date', 'asc');
 
