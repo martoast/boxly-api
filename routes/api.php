@@ -509,6 +509,8 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
 
             Route::post('/{order}/consolidate', [AdminOrderController::class, 'consolidateOrder']);
             Route::post('/{order}/cancel-consolidation', [AdminOrderController::class, 'cancelConsolidation']);
+            Route::post('/{order}/proofs', [AdminOrderController::class, 'uploadProofs']);
+            Route::delete('/{order}/proofs/{index}', [AdminOrderController::class, 'deleteProof'])->where('index', '[0-9]+');
             // Operations Board reschedule — set/clear ship date on a consolidated order
             Route::post('/{order}/ship-date', [OperationsBoardController::class, 'updateShipDate']);
             Route::post('/{order}/mark-consolidation-paid', [AdminOrderController::class, 'markConsolidationPaid']);

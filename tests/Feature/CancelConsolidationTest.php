@@ -32,7 +32,7 @@ class CancelConsolidationTest extends LiveShoppingTestCase
             $t->string('order_type')->nullable(); $t->decimal('box_price', 10, 2)->nullable(); $t->string('box_size')->nullable();
             $t->string('stripe_price_id')->nullable(); $t->string('stripe_product_id')->nullable(); $t->string('stripe_invoice_id')->nullable();
             $t->text('payment_link')->nullable(); $t->timestamp('paid_at')->nullable(); $t->date('planned_ship_date')->nullable();
-            $t->string('currency')->nullable(); $t->decimal('protection_total', 10, 2)->default(0); $t->json('delivery_address')->nullable();
+            $t->string('currency')->nullable(); $t->decimal('protection_total', 10, 2)->default(0); $t->json('delivery_address')->nullable(); $t->json('proof_of_purchase_files')->nullable();
             $t->timestamps();
         });
         Schema::create('order_boxes', function (Blueprint $t) {
@@ -112,5 +112,22 @@ class CancelConsolidationTest extends LiveShoppingTestCase
         $order = $this->consolidated(User::factory()->createQuietly());
         $this->actingAs(User::factory()->createQuietly())->postJson("/admin/orders/{$order->id}/cancel-consolidation")->assertStatus(403);
         $this->assertSame([], $this->stripeCalls);
+    }
+
+    public function test_an_admin_attaches_receipts_to_a_paid_order_and_removes_one(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('spaces');
+        $admin = User::factory()->createQuietly(['role' => 'admin']);
+        $order = $this->consolidated(User::factory()->createQuietly(['name' => 'María Fernanda Piña']), extra: ['status' => 'paid', 'paid_at' => now()]);
+        $pdf = fn ($n) => \Illuminate\Http\UploadedFile::fake()->createWithContent($n, '%PDF-1.4 receipt');
+        $r = $this->actingAs($admin)->post("/admin/orders/{$order->id}/proofs", ['files' => [$pdf('target.pdf'), $pdf('nike.pdf')]], ['Accept' => 'application/json'])->assertOk();
+        $files = $r->json('data.proof_of_purchase_files');
+        $this->assertSame(['target.pdf', 'nike.pdf'], array_column($files, 'filename'), 'a paid order takes them (the customer upload refuses)');
+        $this->assertStringContainsString('/orders/26SGAQZH/proofs/', $files[0]['path']);
+        \Illuminate\Support\Facades\Storage::disk('spaces')->assertExists($files[0]['path']);
+        $this->actingAs($admin)->post("/admin/orders/{$order->id}/proofs", ['files' => [\Illuminate\Http\UploadedFile::fake()->createWithContent('x.png', 'png')]], ['Accept' => 'application/json'])->assertStatus(422);
+        $this->actingAs($admin)->deleteJson("/admin/orders/{$order->id}/proofs/0")->assertOk()->assertJsonPath('data.proof_of_purchase_files.0.filename', 'nike.pdf');
+        \Illuminate\Support\Facades\Storage::disk('spaces')->assertMissing($files[0]['path']);
+        $this->actingAs(User::factory()->createQuietly())->post("/admin/orders/{$order->id}/proofs", ['files' => [$pdf('a.pdf')]], ['Accept' => 'application/json'])->assertStatus(403);
     }
 }

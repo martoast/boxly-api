@@ -19,6 +19,50 @@ use Laravel\Cashier\Cashier;
 
 class AdminOrderController extends Controller
 {
+    /**
+     * PROOF OF PURCHASE BY AN ADMIN, at ANY status (2026-12-09, Alex: a paid customer sent her store receipts on WhatsApp and the
+     * customer's own upload refuses after packages_complete). POST /admin/orders/{order}/proofs (files[] PDF, ≤10 MB each) appends
+     * to the order's proof_of_purchase_files in the customer's own folder, exactly as her upload would; DELETE …/proofs/{index}
+     * removes one added by mistake.
+     */
+    public function uploadProofs(Request $request, Order $order)
+    {
+        $request->validate([
+            'files' => 'required|array|min:1|max:20',
+            'files.*' => 'file|mimes:pdf|max:10240', // PDF only, as for the customer: legal needs the order-confirmation PDF
+        ], ['files.*.mimes' => 'Proof of purchase must be a PDF file.']);
+        $user = $order->user;
+        $storagePath = 'users/' . Str::slug($user->name) . "-{$user->id}/orders/{$order->order_number}/proofs";
+        $files = $order->proof_of_purchase_files ?? [];
+        foreach ($request->file('files') as $file) {
+            $filename = 'proof-' . time() . '-' . Str::random(6) . '.' . $file->getClientOriginalExtension();
+            $path = Storage::disk('spaces')->putFileAs($storagePath, $file, $filename, 'public');
+            $files[] = [
+                'path' => $path,
+                'url' => config('filesystems.disks.spaces.url') . '/' . $path,
+                'filename' => $file->getClientOriginalName(),
+                'mime_type' => $file->getClientMimeType(),
+                'size' => $file->getSize(),
+                'added_by' => $request->user()->id,
+            ];
+        }
+        $order->update(['proof_of_purchase_files' => $files]);
+        Log::info('admin added proofs of purchase', ['order' => $order->order_number, 'count' => count($request->file('files')), 'by' => $request->user()->id]);
+
+        return response()->json(['success' => true, 'data' => ['order_number' => $order->order_number, 'proof_of_purchase_files' => $files]]);
+    }
+
+    public function deleteProof(Request $request, Order $order, int $index)
+    {
+        $files = $order->proof_of_purchase_files ?? [];
+        if (! isset($files[$index])) return response()->json(['success' => false, 'message' => 'Proof not found'], 404);
+        if (! empty($files[$index]['path'])) Storage::disk('spaces')->delete($files[$index]['path']);
+        array_splice($files, $index, 1);
+        $order->update(['proof_of_purchase_files' => array_values($files)]);
+
+        return response()->json(['success' => true, 'data' => ['order_number' => $order->order_number, 'proof_of_purchase_files' => array_values($files)]]);
+    }
+
     public function index(Request $request)
     {
         $request->validate([
