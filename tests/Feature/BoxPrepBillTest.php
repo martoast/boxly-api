@@ -193,7 +193,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $o = $this->order($polet, 'awaiting_packages', [], items: 2, arrived: false);
         $other = $this->order($polet, 'packages_complete', [], items: 1, arrived: true);
         $this->failSend = true;
-        $this->bill($this->admin(), $polet)->assertStatus(502)->assertJsonPath('code', 'billing_failed');
+        $this->bill($this->admin(), $polet)->assertStatus(500)->assertJsonPath('code', 'billing_failed');
         $this->assertSame('awaiting_packages', $o->fresh()->status, 'status not moved');
         $this->assertNotNull(Order::find($other->id), 'nothing merged');
         $this->assertSame(2, DB::table('order_items')->where('order_id', $o->id)->where('arrived', false)->count(), 'nothing marked arrived');

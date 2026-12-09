@@ -189,8 +189,11 @@ class AdminBoxPrepController extends Controller
                 try { $invoicer->voidUnpaid($invoiceId, $stripe); } catch (\Throwable $ignored) {}
             }
             Log::error('box-prep bill failed', ['customer_id' => $customer->id, 'key' => $key, 'error' => $e->getMessage()]);
+            // also in the server output (the app log is a file inside the container; 2026-12-09 failures were invisible)
+            Log::channel('stderr')->error('box-prep bill failed', ['customer_id' => $customer->id, 'key' => $key, 'error' => get_class($e) . ': ' . $e->getMessage(), 'at' => basename($e->getFile()) . ':' . $e->getLine()]);
             $code = in_array($e->getMessage(), ['invoice_paid', 'order_paid'], true) ? $e->getMessage() : 'billing_failed';
-            return $this->refuse($code === 'billing_failed' ? 502 : 422, $code, $code === 'billing_failed' ? 'Billing failed; nothing was changed: ' . $e->getMessage() : 'The order or its invoice is already paid; nothing was changed.');
+            // 500, not 502: the DigitalOcean gateway replaces an app's 502 with its own HTML page and the reason was lost (2026-12-09)
+            return $this->refuse($code === 'billing_failed' ? 500 : 422, $code, $code === 'billing_failed' ? 'Billing failed; nothing was changed: ' . $e->getMessage() : 'The order or its invoice is already paid; nothing was changed.');
         }
 
         if ($notify) {

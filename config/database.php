@@ -98,7 +98,8 @@ return [
             // SPEED (2026-12-09): each request opened a new encrypted DB connection (~50–80 ms). The API's 8 long-lived web workers now
             // keep ONE connection each (8 idle at most; the scheduler's short processes still close theirs). DB_PERSISTENT=false turns
             // it off without a code change. A connection the database dropped is reopened by Laravel's lost-connection retry.
-            'options' => extension_loaded('pdo_pgsql') ? array_filter([PDO::ATTR_PERSISTENT => (bool) env('DB_PERSISTENT', true)]) : [],
+            // OFF by default again (2026-12-09): 4 box-prep bills failed right after it went live — ruled out first; DB_PERSISTENT=true re-enables
+            'options' => extension_loaded('pdo_pgsql') ? array_filter([PDO::ATTR_PERSISTENT => (bool) env('DB_PERSISTENT', false)]) : [],
         ],
 
         'sqlsrv' => [
