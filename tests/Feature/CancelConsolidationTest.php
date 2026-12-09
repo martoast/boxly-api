@@ -130,4 +130,20 @@ class CancelConsolidationTest extends LiveShoppingTestCase
         \Illuminate\Support\Facades\Storage::disk('spaces')->assertMissing($files[0]['path']);
         $this->actingAs(User::factory()->createQuietly())->post("/admin/orders/{$order->id}/proofs", ['files' => [$pdf('a.pdf')]], ['Accept' => 'application/json'])->assertStatus(403);
     }
+
+    public function test_a_customer_adds_receipts_at_any_stage_but_removes_only_before_processing(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('spaces');
+        $me = User::factory()->createQuietly(['name' => 'María Fernanda Piña']);
+        $pdf = fn ($n) => \Illuminate\Http\UploadedFile::fake()->createWithContent($n, '%PDF-1.4 receipt');
+        $paid = $this->consolidated($me, extra: ['status' => 'paid', 'paid_at' => now()]);
+        $this->actingAs($me)->post("/orders/{$paid->id}/proofs", ['files' => [$pdf('tickets.pdf')]], ['Accept' => 'application/json'])
+            ->assertOk()->assertJsonPath('data.proof_of_purchase_files.0.filename', 'tickets.pdf');
+        $this->actingAs($me)->deleteJson("/orders/{$paid->id}/proofs/0")->assertStatus(422);
+        $this->assertCount(1, $paid->fresh()->proof_of_purchase_files, 'kept: the order is being processed');
+        $open = $this->consolidated($me, extra: ['order_number' => '26OPEN01', 'status' => 'collecting', 'stripe_invoice_id' => null]);
+        $this->actingAs($me)->post("/orders/{$open->id}/proofs", ['files' => [$pdf('a.pdf')]], ['Accept' => 'application/json'])->assertOk();
+        $this->actingAs($me)->deleteJson("/orders/{$open->id}/proofs/0")->assertOk();
+        $this->actingAs(User::factory()->createQuietly())->post("/orders/{$paid->id}/proofs", ['files' => [$pdf('x.pdf')]], ['Accept' => 'application/json'])->assertStatus(403);
+    }
 }

@@ -270,21 +270,12 @@ class OrderController extends Controller
             return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
         }
 
-        if (!in_array($order->status, [
-            Order::STATUS_COLLECTING,
-            Order::STATUS_AWAITING_PACKAGES,
-            Order::STATUS_PACKAGES_COMPLETE,
-        ])) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Cannot modify proofs - order is already being processed.',
-            ], 422);
-        }
-
+        // Receipts can be added at ANY stage (Alex 2026-12-09: a paid customer had hers ready only after paying); removing one is
+        // still limited to before processing (deleteProof)
         $request->validate([
             'files' => 'required|array|min:1',
-            // PDF only — legal/law-enforcement need the order-confirmation PDF.
-            'files.*' => 'file|mimes:pdf|max:10240', // 10MB each
+            // PDF only — legal/law-enforcement need the order-confirmation PDF. Up to 25 MB: phone PDFs of photographed receipts.
+            'files.*' => 'file|mimes:pdf|max:25600',
         ], [
             'files.*.mimes' => 'Proof of purchase must be a PDF file.',
         ]);
@@ -321,6 +312,10 @@ class OrderController extends Controller
     {
         if ($order->user_id !== $request->user()->id) {
             return response()->json(['success' => false, 'message' => 'Unauthorized'], 403);
+        }
+
+        if (!in_array($order->status, [Order::STATUS_COLLECTING, Order::STATUS_AWAITING_PACKAGES, Order::STATUS_PACKAGES_COMPLETE])) {
+            return response()->json(['success' => false, 'message' => 'Receipts can no longer be removed once the order is being processed.'], 422);
         }
 
         $files = $order->proof_of_purchase_files ?? [];
