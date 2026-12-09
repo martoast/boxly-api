@@ -337,19 +337,8 @@ class AdminLabelScanController extends Controller
                 'phone_last4' => substr(preg_replace('/\D+/', '', (string) $u->phone), -4) ?: null, 'why' => $why];
         };
         if ($q !== '') {
-            $digits = preg_replace('/\D+/', '', $q);
-            $words = preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii($q)), -1, PREG_SPLIT_NO_EMPTY);
-            $add($customers->filter(function ($u) use ($q, $digits, $words) {
-                if (str_contains($q, '@')) return str_contains(strtolower((string) $u->email), strtolower($q));
-                if (strlen($digits) >= 4 && strlen($digits) === strlen(preg_replace('/[\s()+-]+/', '', $q))) return str_contains(preg_replace('/\D+/', '', (string) $u->phone), $digits);
-                $have = preg_split('/[^a-z0-9]+/', strtolower(\Illuminate\Support\Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
-                foreach ($words as $w) {
-                    $hit = false;
-                    foreach ($have as $h) if (str_starts_with($h, $w) || (strlen($w) >= 4 && CustomerNameMatch::wordMatches($w, [$h], ''))) { $hit = true; break; }
-                    if (! $hit) return false;
-                }
-                return (bool) $words;
-            }), 'search');
+            $ids = CustomerNameMatch::search($q, $customers, 8);
+            $add($customers->whereIn('id', $ids)->sortBy(fn ($u) => array_search($u->id, $ids)), 'search');
         } else {
             $name = CustomerNameMatch::stripLabelPrefix($labelScan->recipient_name);
             if ($labelScan->user_id) $add($customers->where('id', $labelScan->user_id), 'current');

@@ -41,8 +41,12 @@ class AdminCustomerController extends Controller
             // spaces/dashes or without the country code (e.g. "669 123 4567")
             // still matches an E.164 number stored as "+526691234567".
             $digits = preg_replace('/\D+/', '', $search);
-            $query->where(function ($q) use ($search, $digits) {
-                $q->where('name', 'like', "%{$search}%")
+            // + the forgiving search (typos, any word order, accents, phone endings): what LIKE misses, never fewer results
+            $fuzzy = \App\Services\CustomerNameMatch::search((string) $search, User::where('role', 'customer')->get(['id', 'name', 'phone', 'email']), 200);
+            $query->where(function ($q) use ($search, $digits, $fuzzy) {
+                if ($fuzzy) $q->whereIn('id', $fuzzy)->orWhere('name', 'like', "%{$search}%");
+                else $q->where('name', 'like', "%{$search}%");
+                $q
                 ->orWhere('email', 'like', "%{$search}%")
                 ->orWhere('phone', 'like', "%{$search}%");
                 if ($digits !== '') {
@@ -93,8 +97,12 @@ class AdminCustomerController extends Controller
             // spaces/dashes or without the country code (e.g. "669 123 4567")
             // still matches an E.164 number stored as "+526691234567".
             $digits = preg_replace('/\D+/', '', $search);
-            $query->where(function ($q) use ($search, $digits) {
-                $q->where('name', 'like', "%{$search}%")
+            // + the forgiving search (typos, any word order, accents, phone endings): what LIKE misses, never fewer results
+            $fuzzy = \App\Services\CustomerNameMatch::search((string) $search, User::where('role', 'customer')->get(['id', 'name', 'phone', 'email']), 200);
+            $query->where(function ($q) use ($search, $digits, $fuzzy) {
+                if ($fuzzy) $q->whereIn('id', $fuzzy)->orWhere('name', 'like', "%{$search}%");
+                else $q->where('name', 'like', "%{$search}%");
+                $q
                 ->orWhere('email', 'like', "%{$search}%")
                 ->orWhere('phone', 'like', "%{$search}%");
                 if ($digits !== '') {

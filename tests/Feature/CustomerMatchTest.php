@@ -14,6 +14,9 @@ class CustomerMatchTest extends LiveShoppingTestCase
     {
         parent::setUp();
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_04_29_000007_add_team_to_users.php', '--force' => true]);
+        if (! \Illuminate\Support\Facades\Schema::hasTable('orders')) {
+            \Illuminate\Support\Facades\Schema::create('orders', function ($t) { $t->id(); $t->foreignId('user_id'); $t->string('order_number')->nullable(); $t->string('status')->nullable(); $t->timestamps(); });
+        }
     }
 
     private function people(): array
@@ -87,5 +90,27 @@ class CustomerMatchTest extends LiveShoppingTestCase
         foreach ($cases as [$written, $saved, $same]) {
             $this->assertSame($same, CustomerNameMatch::expectMatches(new User(['name' => $saved, 'email' => 'x@y.com']), ['name' => $written]), "{$written} → {$saved}");
         }
+    }
+
+    public function test_the_forgiving_customer_search(): void
+    {
+        $fab = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Fabiola Pérez', 'phone' => '+526641231940', 'email' => 'fabi@x.com']);
+        $mich = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Michelle Fabila Perez', 'phone' => '+526649871940' . '', 'email' => 'm@x.com']);
+        $polet = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores', 'phone' => '+526641940222', 'email' => 'polet@x.com']);
+        $all = User::where('role', 'customer')->get(['id', 'name', 'phone', 'email']);
+        $this->assertSame($fab->id, CustomerNameMatch::search('fabyola peres', $all)[0], 'typos');
+        $this->assertSame($fab->id, CustomerNameMatch::search('perez fabiola', $all)[0], 'any order, accents');
+        $this->assertSame($polet->id, CustomerNameMatch::search('BOXLY mataflores', $all)[0], 'run-together surnames');
+        $this->assertSame($fab->id, CustomerNameMatch::search('fab pe', $all)[0], 'starts of words; the exact-start customer first');
+        $this->assertSame([$fab->id, $mich->id], array_slice(CustomerNameMatch::search('1940', $all), 0, 2), 'phone endings first');
+        $this->assertSame($polet->id, CustomerNameMatch::search('1940', $all)[2], 'then phones that contain it');
+        $this->assertSame([$polet->id], CustomerNameMatch::search('polet@', $all));
+        $this->assertSame([], CustomerNameMatch::search('zzzz qqqq', $all));
+        // the admin customer list finds a misspelling it used to miss, and still finds an exact one
+        $admin = User::factory()->createQuietly(['role' => 'admin']);
+        $ids = fn ($q) => array_column($this->actingAs($admin)->getJson('/admin/customers?search=' . urlencode($q))->assertOk()->json('data.data'), 'id');
+        $this->assertContains($fab->id, $ids('fabyola'));
+        $this->assertContains($fab->id, $ids('perez fabiola'));
+        $this->assertContains($polet->id, $ids('polet@x.com'));
     }
 }

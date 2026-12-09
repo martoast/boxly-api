@@ -192,6 +192,52 @@ class CustomerNameMatch
         return collect(array_intersect_key(self::$byId[$oid], $ids ?? []))->values(); // those customers, without scanning the list
     }
 
+    /**
+     * FIND A CUSTOMER BY WHAT A PERSON TYPED (2026-12-08, Alex: the user search should be faster and better). Ranked customer ids:
+     *  - an email (has "@"): the email contains it;
+     *  - a phone (only digits, spaces, + ( ) -; 3+ digits): the number ENDS with it first ("1940" = the phone ending 1940), then contains;
+     *  - a name: every typed word, in any order, is a name word, its start ("fab"), or a near-typo / sound-alike of one (same folding
+     *    as the label matcher: "fabyola" = Fabiola, "peres" = Perez) — accents and BOXLY ignored. Exact words rank above starts above typos.
+     * `$customers`: users with id, name, phone, email.
+     */
+    public static function search(string $q, $customers, int $limit = 20): array
+    {
+        $q = trim($q);
+        if ($q === '') return [];
+        $scores = [];
+        if (str_contains($q, '@')) {
+            foreach ($customers as $u) if (str_contains(strtolower((string) $u->email), strtolower($q))) $scores[$u->id] = 10;
+        } elseif (preg_match('/^[\d\s()+.-]+$/', $q) && strlen($d = preg_replace('/\D+/', '', $q)) >= 3) {
+            foreach ($customers as $u) {
+                $p = preg_replace('/\D+/', '', (string) $u->phone);
+                if ($p !== '' && str_ends_with($p, $d)) $scores[$u->id] = 10;
+                elseif ($p !== '' && str_contains($p, $d)) $scores[$u->id] = 5;
+            }
+        } else {
+            $words = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii(self::stripLabelPrefix($q))), -1, PREG_SPLIT_NO_EMPTY), fn ($w) => $w !== 'boxly'));
+            if (! $words) return [];
+            foreach ($customers as $u) {
+                $have = preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
+                if (! $have) continue;
+                for ($i = 0, $n = count($have); $i + 1 < $n; $i++) $have[] = $have[$i] . $have[$i + 1]; // "mataflores"
+                $total = 0;
+                foreach ($words as $w) {
+                    $best = 0;
+                    foreach ($have as $h) {
+                        if ($h === $w) { $best = 3; break; }
+                        if (str_starts_with($h, $w)) $best = max($best, 2);
+                        elseif ($best < 1 && strlen($w) >= 3 && (self::fold($h) === self::fold($w) || (strlen($w) >= 4 && self::wordMatches($w, [$h], '')))) $best = 1;
+                    }
+                    if (! $best) { $total = 0; break; }
+                    $total += $best;
+                }
+                if ($total) $scores[$u->id] = $total;
+            }
+        }
+        arsort($scores);
+        return array_slice(array_keys($scores), 0, $limit);
+    }
+
     /** The key a label name is remembered by: prefix off, accents off, lower case, single spaces. */
     public static function aliasKey(?string $name): string
     {
