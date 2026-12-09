@@ -611,6 +611,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::get('/', [AdminLabelScanController::class, 'index']);
             Route::get('/stats', [AdminLabelScanController::class, 'stats']);
             Route::post('/rematch', [AdminLabelScanController::class, 'rematch']);
+            Route::get('/shadow-report', [AdminLabelScanController::class, 'shadowReport']);
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::put('/{labelScan}', [AdminLabelScanController::class, 'update']);
             Route::post('/{labelScan}/candidates', [AdminLabelScanController::class, 'candidates']);

@@ -214,6 +214,10 @@ class AdminLabelScanController extends Controller
             ])->load('creator:id,name');
         }
 
+        if (\App\Jobs\ShadowReadLabelScanJob::enabled()) {
+            foreach ($rows as $r) if (! ($r->duplicate ?? false) && $r->wasRecentlyCreated) \App\Jobs\ShadowReadLabelScanJob::dispatch($r->id);
+        }
+
         return response()->json(['success' => true, 'data' => $rows], 201);
     }
 
@@ -334,6 +338,56 @@ class AdminLabelScanController extends Controller
         }
 
         return response()->json(['success' => true, 'data' => array_slice(array_values($found), 0, 8)]);
+    }
+
+    /**
+     * SHADOW REPORT (admin): the local reader next to what actually happened, for scans uploaded in [since, until]. Truth is only what
+     * a PERSON decided (match_status manual, or dismissed); a match only the current reader made is "unconfirmed". Returns counts and
+     * every disagreement with its photo, for review before anything counts as wrong.
+     */
+    public function shadowReport(Request $request)
+    {
+        $v = $request->validate(['since' => 'required|date', 'until' => 'nullable|date']);
+        $rows = LabelScan::where('created_at', '>', \Illuminate\Support\Carbon::parse($v['since'])->utc())
+            ->where('created_at', '<=', isset($v['until']) ? \Illuminate\Support\Carbon::parse($v['until'])->utc() : now())
+            ->orderBy('id')->get();
+        $dismissed = array_values(LabelScan::DISMISSED);
+        $c = ['scans' => $rows->count(), 'shadow_read' => 0, 'failed' => 0,
+            'confirmed' => ['total' => 0, 'local_right' => 0, 'local_wrong' => 0, 'local_asked' => 0, 'current_right' => 0, 'current_wrong' => 0, 'current_asked' => 0],
+            'unconfirmed' => ['agree' => 0, 'differ' => 0, 'local_only' => 0, 'current_only' => 0, 'neither' => 0],
+            'tracking' => ['same' => 0, 'differ' => 0, 'local_missing' => 0], 'ms' => []];
+        $review = [];
+        foreach ($rows as $r) {
+            if (! $r->shadow_status) continue;
+            if ($r->shadow_status === 'failed') { $c['failed']++; continue; }
+            $c['shadow_read']++;
+            if ($r->shadow_ms) $c['ms'][] = $r->shadow_ms;
+            $local = $r->shadow_status === 'matched' ? (int) $r->shadow_customer_id : null;
+            $person = $r->match_status === 'manual' || in_array($r->match_status, $dismissed, true);
+            if ($person) {
+                $truth = in_array($r->match_status, $dismissed, true) ? null : ($r->user_id ? (int) $r->user_id : null);
+                $c['confirmed']['total']++;
+                $c['confirmed'][$local === null ? 'local_asked' : ($local === $truth ? 'local_right' : 'local_wrong')]++;
+                if ($local !== null && $local !== $truth) $review[] = $r;
+            } else {
+                $current = $r->match_status === 'matched' ? (int) $r->user_id : null;
+                $key = $local && $current ? ($local === $current ? 'agree' : 'differ') : ($local ? 'local_only' : ($current ? 'current_only' : 'neither'));
+                $c['unconfirmed'][$key]++;
+                if (in_array($key, ['differ', 'local_only'], true)) $review[] = $r;
+            }
+            if ($r->tracking_number) {
+                $c['tracking'][! $r->shadow_tracking ? 'local_missing' : (strcasecmp($r->shadow_tracking, $r->tracking_number) === 0 ? 'same' : 'differ')]++;
+            }
+        }
+        sort($c['ms']);
+        $n = count($c['ms']);
+        $c['ms'] = ['p50' => $n ? $c['ms'][intdiv($n, 2)] : null, 'p95' => $n ? $c['ms'][min($n - 1, (int) floor($n * 0.95))] : null];
+
+        return response()->json(['success' => true, 'data' => $c + ['review' => array_map(fn ($r) => [
+            'id' => $r->id, 'image_url' => $r->image_url, 'recipient_name' => $r->recipient_name, 'shadow_name' => $r->shadow_name,
+            'user_id' => $r->user_id, 'match_status' => $r->match_status, 'shadow_customer_id' => $r->shadow_customer_id,
+            'tracking_number' => $r->tracking_number, 'shadow_tracking' => $r->shadow_tracking,
+        ], $review)]]);
     }
 
     /** Delete one package row (its photo stays in storage: another row from the same photo may use it). */

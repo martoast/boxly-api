@@ -8,6 +8,13 @@ return [
     |--------------------------------------------------------------------------
     */
 
+    // the LOCAL label reader (2026-12-08): shadow reads only until the shadow report says otherwise
+    'label_reader' => [
+        'url' => env('LABEL_READER_URL'),
+        'token' => env('LABEL_READER_TOKEN'),
+        'shadow' => env('LABEL_READER_SHADOW', false),
+    ],
+
     'postmark' => [
         'token' => env('POSTMARK_TOKEN'),
     ],
