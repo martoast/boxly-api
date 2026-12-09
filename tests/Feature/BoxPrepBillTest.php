@@ -28,7 +28,8 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_04_29_000007_add_team_to_users.php', '--force' => true]);
         foreach (['order_boxes', 'order_items', 'orders', 'box_prep_bills'] as $t) Schema::dropIfExists($t);
         Schema::create('orders', function (Blueprint $t) {
-            $t->id(); $t->foreignId('user_id'); $t->string('order_number')->nullable(); $t->string('status')->default('collecting');
+            $t->id(); $t->string('tracking_number'); // NOT NULL, no default — as in production
+             $t->foreignId('user_id'); $t->string('order_number')->nullable(); $t->string('status')->default('collecting');
             $t->string('order_type')->nullable(); $t->decimal('box_price', 10, 2)->nullable(); $t->string('box_size')->nullable();
             $t->string('stripe_price_id')->nullable(); $t->string('stripe_product_id')->nullable(); $t->string('stripe_invoice_id')->nullable();
             $t->text('payment_link')->nullable(); $t->timestamp('paid_at')->nullable(); $t->date('planned_ship_date')->nullable();
@@ -71,7 +72,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
 
     private function order(User $u, string $status, array $over = [], int $items = 0, bool $arrived = false): Order
     {
-        $o = Order::unguarded(fn () => Order::create(array_merge(['user_id' => $u->id, 'order_number' => strtoupper(substr(md5((string) microtime(true) . rand()), 0, 8)), 'status' => $status, 'order_type' => 'shipping',
+        $o = Order::unguarded(fn () => Order::create(array_merge(['user_id' => $u->id, 'order_number' => strtoupper(substr(md5((string) microtime(true) . rand()), 0, 8)), 'tracking_number' => 'TRK' . rand(100000, 999999), 'status' => $status, 'order_type' => 'shipping',
             'delivery_address' => ['full_address' => 'Calle 1 #2, Tijuana'], 'created_at' => now()->subMinutes(10 - $u->id)], $over)));
         for ($i = 0; $i < $items; $i++) DB::table('order_items')->insert(['order_id' => $o->id, 'product_name' => "Item $i", 'arrived' => $arrived]);
         return $o;
@@ -98,6 +99,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->assertSame(29, DB::table('order_items')->where('order_id', $building->id)->count());
         $new = Order::where('order_number', $r->json('order_number'))->first();
         $this->assertSame('awaiting_payment', $new->status);
+        $this->assertNotEmpty($new->tracking_number, 'a fresh order gets its tracking number (required in production)');
         $this->assertSame($r->json('invoice_id'), $new->stripe_invoice_id);
         $this->assertStringContainsString('Av. Revolución', $r->json('jesus.address'));
         Mail::assertQueued(\App\Mail\OrderConsolidatedInvoice::class, 1);

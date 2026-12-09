@@ -137,6 +137,7 @@ class AdminBoxPrepController extends Controller
                 $target = Order::create([
                     'user_id' => $customer->id,
                     'order_number' => Order::generateOrderNumber(),
+                    'tracking_number' => Order::generateTrackingNumber(), // required in production (2026-12-09: 4 fresh-order bills failed)
                     'status' => Order::STATUS_PACKAGES_COMPLETE,
                     'order_type' => 'shipping',
                     'delivery_address' => $plan['address'],
