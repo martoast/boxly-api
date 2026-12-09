@@ -66,7 +66,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
                     $this->t->calls[] = 'invoice create ' . ($k ?? '-');
                     if ($k && isset($this->t->stripeKeys[$k])) return ($this->o)(['id' => $this->t->stripeKeys[$k], 'status' => 'draft']); // Stripe replays the FIRST answer
                     $id = 'in_new_' . (count($this->t->stripeInvoices) + 1);
-                    $this->t->stripeInvoices[$id] = ['status' => 'draft', 'items' => 0, 'sent' => 0];
+                    $this->t->stripeInvoices[$id] = ['status' => 'draft', 'items' => 0, 'sent' => 0, 'amount' => 0];
                     if ($k) $this->t->stripeKeys[$k] = $id;
                     if ($this->t->createTimesOut) { $this->t->createTimesOut = false; throw \Stripe\Exception\ApiConnectionException::factory('Request timed out'); }
                     return ($this->o)(['id' => $id, 'status' => 'draft']);
@@ -75,7 +75,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
                 public function sendInvoice($id) {
                     if ($e = $this->t->failSend) { $this->t->failSend = null; throw $e; }
                     $this->t->calls[] = "send $id"; if (isset($this->t->stripeInvoices[$id])) $this->t->stripeInvoices[$id]['sent']++;
-                    return ($this->o)(['id' => $id, 'hosted_invoice_url' => "https://invoice.stripe.com/$id"]);
+                    return ($this->o)(['id' => $id, 'hosted_invoice_url' => "https://invoice.stripe.com/$id", 'amount_due' => $this->t->stripeInvoices[$id]['amount'] ?? 0]);
                 }
                 public function retrieve($id) { $this->t->calls[] = "retrieve $id"; return ($this->o)(['id' => $id, 'status' => $this->t->stripeInvoices[$id]['status'] ?? $this->t->existingInvoiceStatus, 'hosted_invoice_url' => "https://invoice.stripe.com/$id"]); }
                 public function voidInvoice($id) { $this->t->calls[] = "void $id"; if (isset($this->t->stripeInvoices[$id])) $this->t->stripeInvoices[$id]['status'] = 'void'; return ($this->o)(['id' => $id]); }
@@ -83,7 +83,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
             'invoiceItems' => new class($test) { public function __construct(private $t) {} public function create($p, $opts = []) {
                 $this->t->calls[] = 'item';
                 $k = $opts['idempotency_key'] ?? null;
-                if (! $k || ! isset($this->t->stripeItemKeys[$k])) { if ($k) $this->t->stripeItemKeys[$k] = true; if (isset($this->t->stripeInvoices[$p['invoice']])) $this->t->stripeInvoices[$p['invoice']]['items']++; }
+                if (! $k || ! isset($this->t->stripeItemKeys[$k])) { if ($k) $this->t->stripeItemKeys[$k] = true; if (isset($this->t->stripeInvoices[$p['invoice']])) { $this->t->stripeInvoices[$p['invoice']]['items']++; $this->t->stripeInvoices[$p['invoice']]['amount'] += $p['amount']; } }
                 return (object) ['id' => 'ii'];
             } },
         ]);
@@ -117,7 +117,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
     {
         $polet = $this->customer();
         $building = $this->order($polet, 'collecting', [], items: 29);
-        $r = $this->bill($this->admin(), $polet)->assertOk()->assertJsonPath('order', 'fresh')->assertJsonPath('total', 2400)
+        $r = $this->bill($this->admin(), $polet)->assertOk()->assertJsonPath('order', 'fresh')->assertJsonPath('total', 2400)->assertJsonPath('invoice_total', 2400)
             ->assertJsonPath('jesus.name', 'Polet Mata Flores')->assertJsonPath('jesus.phone', '+526641234567')->assertJsonPath('jesus.boxes.0.length', 42);
         $this->assertContains('collecting_order_untouched', $r->json('warnings'));
         $this->assertSame('collecting', $building->fresh()->status);
@@ -302,7 +302,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->bill($this->admin(), $polet)->assertOk()->assertJsonPath('idempotent_replay', false);
         $live = array_filter($this->stripeInvoices, fn ($i) => $i['status'] !== 'void');
         $this->assertCount(1, $this->stripeInvoices, 'still exactly ONE invoice at Stripe');
-        $this->assertSame(['status' => 'open', 'items' => 1, 'sent' => 1], reset($live), 'finished and sent once');
+        $this->assertSame(['status' => 'open', 'items' => 1, 'sent' => 1], array_diff_key(reset($live), ['amount' => 1]), 'finished and sent once');
         $creates = array_values(array_filter($this->calls, fn ($c) => str_starts_with($c, 'invoice create')));
         $this->assertSame($creates[0], $creates[1], 'the retry used the SAME Stripe key');
     }
@@ -316,7 +316,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->assertSame('open', reset($this->stripeInvoices)['status'], 'left as Stripe has it, not voided');
         $this->bill($this->admin(), $polet)->assertOk();
         $this->assertCount(1, $this->stripeInvoices);
-        $this->assertSame(['status' => 'open', 'items' => 1, 'sent' => 1], reset($this->stripeInvoices), 'not finalized twice, no duplicate lines');
+        $this->assertSame(['status' => 'open', 'items' => 1, 'sent' => 1], array_diff_key(reset($this->stripeInvoices), ['amount' => 1]), 'not finalized twice, no duplicate lines');
     }
 
     public function test_total_box_weight_is_the_same_from_loaded_boxes_and_from_the_query(): void

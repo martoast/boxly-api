@@ -86,7 +86,8 @@ class BoxInvoicer
     }
 
     /**
-     * The Stripe invoice for the order's boxes: created, finalized and sent (Stripe emails it). Returns [invoice_id, hosted_url].
+     * The Stripe invoice for the order's boxes: created, finalized and sent (Stripe emails it). Returns [invoice_id, hosted_url,
+     * amount_due] — amount_due as STRIPE has it (major units), so a caller can check it against what it meant to bill.
      * $idempotencyKey makes a retried request CONTINUE Stripe's first invoice instead of creating a second (2026-12-09, Neon): the
      * create is replayed by Stripe, then the invoice's LIVE state decides — draft: lines + finalize + send; open: send; paid: done;
      * void: this key's invoice was taken back (StaleInvoiceKey: the caller moves to a fresh key).
@@ -123,7 +124,8 @@ class BoxInvoicer
         $status = $idempotencyKey ? ($stripe->invoices->retrieve($invoice->id)->status ?? 'draft') : 'draft';
         if ($status === 'void' || $status === 'uncollectible') throw new StaleInvoiceKey($invoice->id);
         if ($status === 'paid') {
-            return [$invoice->id, $stripe->invoices->retrieve($invoice->id)->hosted_invoice_url ?? null];
+            $live = $stripe->invoices->retrieve($invoice->id);
+            return [$invoice->id, $live->hosted_invoice_url ?? null, isset($live->amount_due) ? $live->amount_due / 100 : null];
         }
         try {
             if ($status === 'draft') {
@@ -147,7 +149,7 @@ class BoxInvoicer
             throw new BillingFailed($e, $voided);
         }
 
-        return [$invoice->id, $sent->hosted_invoice_url];
+        return [$invoice->id, $sent->hosted_invoice_url, isset($sent->amount_due) ? $sent->amount_due / 100 : null];
     }
 
     /** Stripe refused the request for good (4xx, not a rate limit or an idempotency clash): retrying it unchanged cannot help. */

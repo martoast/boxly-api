@@ -120,6 +120,7 @@ class AdminBoxPrepController extends Controller
         $paymentMethod = $data['payment_method'] ?? 'stripe';
         $notify = $request->has('notify') ? $request->boolean('notify') : true;
         $invoiceId = null;
+        $invoiceTotal = null;
         // Only a success is stored under the key (refusals and failures never are, so a retry after a fix runs for real). The STRIPE
         // key moves on (…:r1, :r2) only when Stripe's state is KNOWN to be clean: a definitive refusal with the half-made invoice
         // voided and confirmed, or a key whose invoice was voided. An unknown outcome (timeout, dropped connection, 5xx) keeps the
@@ -160,7 +161,7 @@ class AdminBoxPrepController extends Controller
             if (! $notify) $target->skipShipDateEmail = true;
             $invoicer->applyBoxes($target, $priced, $data['ship_date']);
             if ($paymentMethod === 'stripe') {
-                [$invoiceId, $link] = $invoicer->sendInvoice($target, $priced, $stripe, "boxprep:{$key}" . ($attempt ? ":r{$attempt}" : ''));
+                [$invoiceId, $link, $invoiceTotal] = $invoicer->sendInvoice($target, $priced, $stripe, "boxprep:{$key}" . ($attempt ? ":r{$attempt}" : ''));
                 $target->stripe_invoice_id = $invoiceId;
                 $target->payment_link = $link;
                 $target->skipEmailNotifications = true;
@@ -176,6 +177,8 @@ class AdminBoxPrepController extends Controller
                 'payment_link' => $target->payment_link,
                 'boxes' => $priced['entries'],
                 'total' => $priced['total'],
+                // what STRIPE billed (amount_due), not our own sum: Suite holds Jesús's message if the two differ (Henry 2026-12-09)
+                'invoice_total' => $invoiceTotal,
                 'currency' => $summary['currency'],
                 'items_marked_arrived' => count($plan['to_arrive']),
                 'warnings' => $plan['warnings'],
