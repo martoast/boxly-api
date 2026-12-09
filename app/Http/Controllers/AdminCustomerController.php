@@ -43,7 +43,7 @@ class AdminCustomerController extends Controller
             // still matches an E.164 number stored as "+526691234567".
             $digits = preg_replace('/\D+/', '', $search);
             // + the forgiving search (typos, any word order, accents, phone endings): what LIKE misses, never fewer results
-            $fuzzy = \App\Services\CustomerNameMatch::search((string) $search, User::where('role', 'customer')->get(['id', 'name', 'phone', 'email']), 200);
+            $fuzzy = \App\Services\CustomerNameMatch::search((string) $search, null, 200);
             $query->where(function ($q) use ($search, $digits, $fuzzy) {
                 if ($fuzzy) $q->whereIn('id', $fuzzy)->orWhere('name', 'like', "%{$search}%");
                 else $q->where('name', 'like', "%{$search}%");
@@ -103,7 +103,7 @@ class AdminCustomerController extends Controller
             // still matches an E.164 number stored as "+526691234567".
             $digits = preg_replace('/\D+/', '', $search);
             // + the forgiving search (typos, any word order, accents, phone endings): what LIKE misses, never fewer results
-            $fuzzy = \App\Services\CustomerNameMatch::search((string) $search, User::where('role', 'customer')->get(['id', 'name', 'phone', 'email']), 200);
+            $fuzzy = \App\Services\CustomerNameMatch::search((string) $search, null, 200);
             $query->where(function ($q) use ($search, $digits, $fuzzy) {
                 if ($fuzzy) $q->whereIn('id', $fuzzy)->orWhere('name', 'like', "%{$search}%");
                 else $q->where('name', 'like', "%{$search}%");

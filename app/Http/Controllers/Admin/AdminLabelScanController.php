@@ -217,7 +217,7 @@ class AdminLabelScanController extends Controller
             // lines; two possible customers stay a question for the card. Otherwise (the old AI read) the old matcher.
             if (! empty($package['name_lines']) || ! empty($package['passes'])) {
                 $passes = ! empty($package['passes']) ? $package['passes'] : [['name' => $package['recipient_name'] ?? null, 'name_lines' => $package['name_lines']]];
-                [$used, $match] = CustomerNameMatch::pickFromPasses($passes, $customers ??= CustomerNameMatch::customers());
+                [$used, $match] = CustomerNameMatch::pickFromPasses($passes, null);
                 $package['recipient_name'] = $used ?? ($package['recipient_name'] ?? null);
                 // LIKELY keeps its one candidate as a suggestion for the card, never as the owner
                 $package['match_why'] = $match['why'];
@@ -330,23 +330,27 @@ class AdminLabelScanController extends Controller
     {
         $this->ensureSameWarehouse($request, $labelScan);
         $q = trim((string) ($request->validate(['q' => 'nullable|string|max:100'])['q'] ?? ''));
-        $customers = User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name', 'phone', 'email', 'municipio', 'estado']);
-        $found = [];
-        $add = function ($users, string $why) use (&$found) {
-            foreach ($users as $u) $found[$u->id] ??= ['id' => $u->id, 'name' => $u->name, 'city' => $u->municipio ?: $u->estado,
-                'phone_last4' => substr(preg_replace('/\D+/', '', (string) $u->phone), -4) ?: null, 'why' => $why];
-        };
+        // ids first (from the finder's in-memory index), then ONE query for just those customers (was: all ~1,800 per request)
+        $ids = []; $why = [];
+        $push = function (array $list, string $w) use (&$ids, &$why) { foreach ($list as $id) if ($id && ! isset($why[$id])) { $ids[] = (int) $id; $why[$id] = $w; } };
         if ($q !== '') {
-            $ids = CustomerNameMatch::search($q, $customers, 8);
-            $add($customers->whereIn('id', $ids)->sortBy(fn ($u) => array_search($u->id, $ids)), 'search');
+            $push(CustomerNameMatch::search($q, null, 8), 'search');
         } else {
             $name = CustomerNameMatch::stripLabelPrefix($labelScan->recipient_name);
-            if ($labelScan->user_id) $add($customers->where('id', $labelScan->user_id), 'current');
-            if ($labelScan->suggested_user_id) $add($customers->where('id', $labelScan->suggested_user_id), 'suggested');
+            $push([$labelScan->user_id], 'current');
+            $push([$labelScan->suggested_user_id], 'suggested');
             // what the matcher says now (an alias a person confirmed since, a clear suggestion), then everyone the name could be, best first
             $now = CustomerNameMatch::labelMatch($name);
-            if ($now['user_id']) $add($customers->where('id', $now['user_id']), $now['why']);
-            foreach (\App\Services\CustomerFinder::shared()->rank($name, 8) as [$score, $u]) $add($customers->where('id', $u['id']), 'name');
+            $push([$now['user_id']], $now['why']);
+            $push(array_map(fn ($r) => $r[1]['id'], \App\Services\CustomerFinder::shared()->rank($name, 8)), 'name');
+        }
+        $ids = array_slice($ids, 0, 8);
+        $rows = User::whereIn('id', $ids)->where('role', User::ROLE_CUSTOMER)->get(['id', 'name', 'phone', 'municipio', 'estado'])->keyBy('id');
+        $found = [];
+        foreach ($ids as $id) {
+            if (! ($u = $rows[$id] ?? null)) continue;
+            $found[] = ['id' => $u->id, 'name' => $u->name, 'city' => $u->municipio ?: $u->estado,
+                'phone_last4' => substr(preg_replace('/\D+/', '', (string) $u->phone), -4) ?: null, 'why' => $why[$id]];
         }
 
         return response()->json(['success' => true, 'data' => array_slice(array_values($found), 0, 8)]);
@@ -367,9 +371,9 @@ class AdminLabelScanController extends Controller
             'passes.*.name_lines.*.source'   => 'nullable|string|max:20',
             'passes.*.name_lines.*.score'    => 'nullable|numeric',
         ]);
-        $customers = CustomerNameMatch::customers();
-        [$line, $m] = CustomerNameMatch::pickFromPasses($v['passes'], $customers);
-        $names = $customers->whereIn('id', array_filter(array_merge([$m['user_id']], $m['candidates'])))->pluck('name', 'id');
+        [$line, $m] = CustomerNameMatch::pickFromPasses($v['passes']);
+        $finder = \App\Services\CustomerFinder::shared();
+        $names = collect(array_filter(array_merge([$m['user_id']], $m['candidates'])))->mapWithKeys(fn ($id) => [$id => $finder->user((int) $id)['name'] ?? null]);
         return response()->json(['success' => true, 'data' => [
             'status' => $m['status'], 'why' => $m['why'], 'line' => $line,
             'customer' => $m['user_id'] ? ['id' => $m['user_id'], 'name' => $names[$m['user_id']] ?? null] : null,

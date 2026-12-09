@@ -64,12 +64,14 @@ class CustomerFinder
             return app(app('customer-finder.key'));
         }
         app()->instance('customer-finder.at', time());
-        $v = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->selectRaw('COUNT(*) c, MAX(updated_at) u')->first();
+        $v = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->selectRaw('COUNT(*) c, MAX(updated_at) u, SUM(id) s, SUM(LENGTH(name)) l')->first();
         $o = \Illuminate\Support\Facades\Schema::hasTable('orders') ? \Illuminate\Support\Facades\DB::table('orders')->count() : 0;
-        $key = 'customer-finder:v1:' . md5(($v->c ?? 0) . '|' . ($v->u ?? '') . '|' . $o);
+        $key = 'customer-finder:v2:' . md5(($v->c ?? 0) . '|' . ($v->u ?? '') . '|' . ($v->s ?? 0) . '|' . ($v->l ?? 0) . '|' . $o);
         // held by THIS app instance (one per request / job / test) — a process-wide static outlived its data in a long-running worker
         if (app()->bound($key)) return app($key);
-        $data = \Illuminate\Support\Facades\Cache::remember($key, 600, function () {
+        // local disk, not the database cache: no DB round trip for a big blob (tests keep their in-memory store)
+        $store = config('cache.default') === 'array' ? 'array' : 'file';
+        $data = \Illuminate\Support\Facades\Cache::store($store)->remember($key, 600, function () {
             $f = new self(self::customers());
             return ['users' => $f->users, 'tri' => $f->tri, 'df' => $f->df, 'n' => $f->n];
         });
@@ -79,6 +81,17 @@ class CustomerFinder
         app()->instance('customer-finder.key', $key);
         app()->instance($key, $f);
         return $f;
+    }
+
+    /** Customers whose phone ends with (best) or contains these digits: ids, best first. */
+    public function byPhone(string $digits, int $k = 20): array
+    {
+        $end = $in = [];
+        foreach ($this->users as $id => $u) {
+            if ($u['phone10'] === '') continue;
+            if (str_ends_with($u['phone10'], substr($digits, -10))) $end[] = $id; elseif (str_contains($u['phone10'], $digits)) $in[] = $id;
+        }
+        return array_slice(array_merge($end, $in), 0, $k);
     }
 
     /** The customer a user id is, as the finder knows it (name, phone10, orders, address). */
@@ -161,7 +174,7 @@ class CustomerFinder
     }
 
     /** [score 0..1, words matched] of written words $q for one customer. */
-    private function score(array $q, array $u): array
+    private function score(array $q, array $u, bool $typed = false): array
     {
         $ct = $u['toks'];
         $units = self::units($ct);
@@ -169,7 +182,7 @@ class CustomerFinder
         foreach ($q as $i => $w) {
             $best = 0.0; $bu = null;
             foreach ($units as $k => $cu) {
-                $s = $this->tsim($w, $cu, $i === count($q) - 1);
+                $s = $this->tsim($w, $cu, $typed || $i === count($q) - 1); // typed: any word may be just its start ("fab pe")
                 if ($s > $best) { $best = $s; $bu = $k; }
             }
             $wi = ($bu !== null && $best >= self::KEEP) ? $this->idf($units[$bu]) : $this->idf($w);
@@ -183,8 +196,8 @@ class CustomerFinder
         return [0.70 * $qcov + 0.20 * $ccov + 0.10 * $first, $matched];
     }
 
-    /** The customers a written name could be, best first: [[score, user], …]. */
-    public function rank(string $text, int $k = 8): array
+    /** The customers a written name could be, best first: [[score, user], …]. `$typed` = a person typing (every word may be a start). */
+    public function rank(string $text, int $k = 8, bool $typed = false): array
     {
         $q = self::toks($text);
         if (! $q) return [];
@@ -202,7 +215,7 @@ class CustomerFinder
         foreach (array_slice($hits, 0, 50, true) as $id => $_) {
             $h = $raw[$id];
             if ($h < 2) continue;
-            [$s, $m] = $this->score($q, $this->users[$id]);
+            [$s, $m] = $this->score($q, $this->users[$id], $typed);
             if ($m >= 1 && $s > 0.35) $out[] = [$s, $this->users[$id]];
         }
         usort($out, fn ($a, $b) => $b[0] <=> $a[0] ?: $a[1]['id'] <=> $b[1]['id']);

@@ -90,7 +90,6 @@ class CustomerNameMatch
      */
     public static function pickName(array $out, $customers = null, ?array $aliases = null): array
     {
-        $customers ??= self::customers(); // loaded once for every line
         $lines = array_values(array_filter(is_array($out['name_lines'] ?? null) ? $out['name_lines'] : [], fn ($l) => is_array($l) && is_string($l['text'] ?? null) && trim($l['text']) !== ''));
         $best = is_string($out['name'] ?? null) ? trim($out['name']) : '';
         if (! $lines) return [$best ?: null, self::labelMatch($best, $customers, $aliases)];
@@ -128,7 +127,6 @@ class CustomerNameMatch
      */
     public static function pickFromPasses(array $passes, $customers = null, ?array $aliases = null): array
     {
-        $customers ??= self::customers();
         if ($aliases === null) { // every remembered name the passes could hit, in ONE query (was one per line)
             $texts = [];
             foreach (array_slice($passes, 0, 4) as $p) {
@@ -200,35 +198,18 @@ class CustomerNameMatch
      *    as the label matcher: "fabyola" = Fabiola, "peres" = Perez) — accents and BOXLY ignored. Exact words rank above starts above typos.
      * `$customers`: users with id, name, phone, email.
      */
-    public static function search(string $q, $customers, int $limit = 20): array
+    public static function search(string $q, $customers = null, int $limit = 20): array
     {
         $q = trim($q);
         if ($q === '') return [];
-        $scores = [];
+        // all from the finder's in-memory index (no customer table scan per search); only an email reads the table, by index
         if (str_contains($q, '@')) {
-            foreach ($customers as $u) if (str_contains(strtolower((string) $u->email), strtolower($q))) $scores[$u->id] = 10;
-        } elseif (preg_match('/^[\d\s()+.-]+$/', $q) && strlen($d = preg_replace('/\D+/', '', $q)) >= 3) {
-            foreach ($customers as $u) {
-                $p = preg_replace('/\D+/', '', (string) $u->phone);
-                if ($p !== '' && str_ends_with($p, $d)) $scores[$u->id] = 10;
-                elseif ($p !== '' && str_contains($p, $d)) $scores[$u->id] = 5;
-            }
-        } else {
-            // a name: the same confusion-proof retrieval the label matcher uses (CustomerFinder), best first; only this list's customers
-            $in = array_flip($customers->pluck('id')->all());
-            foreach (CustomerFinder::shared()->rank($q, max($limit, 20)) as $i => [$score, $u]) if (isset($in[$u['id']])) $scores[$u['id']] = 100 - $i;
-            // + the start of a name typed in the admin search box ("fab pe"): words that begin customer words, any order
-            $words = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii(self::stripLabelPrefix($q))), -1, PREG_SPLIT_NO_EMPTY), fn ($w) => $w !== 'boxly'));
-            if ($words) foreach ($customers as $u) {
-                if (isset($scores[$u->id])) continue;
-                $have = preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
-                $all = true;
-                foreach ($words as $w) { $hit = false; foreach ($have as $h) if (str_starts_with($h, $w)) { $hit = true; break; } if (! $hit) { $all = false; break; } }
-                if ($all) $scores[$u->id] = 50;
-            }
+            return User::where('role', User::ROLE_CUSTOMER)->where('email', 'like', '%' . str_replace(['%', '_'], ['\\%', '\\_'], $q) . '%')->orderBy('id')->limit($limit)->pluck('id')->all();
         }
-        arsort($scores);
-        return array_slice(array_keys($scores), 0, $limit);
+        if (preg_match('/^[\d\s()+.-]+$/', $q) && strlen($d = preg_replace('/\D+/', '', $q)) >= 3) {
+            return CustomerFinder::shared()->byPhone($d, $limit);
+        }
+        return array_map(fn ($r) => $r[1]['id'], CustomerFinder::shared()->rank($q, $limit, true));
     }
 
     /** The key a label name is remembered by: prefix off, accents off, lower case, single spaces. */
