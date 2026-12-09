@@ -318,4 +318,14 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $this->assertCount(1, $this->stripeInvoices);
         $this->assertSame(['status' => 'open', 'items' => 1, 'sent' => 1], reset($this->stripeInvoices), 'not finalized twice, no duplicate lines');
     }
+
+    public function test_total_box_weight_is_the_same_from_loaded_boxes_and_from_the_query(): void
+    {
+        $o = $this->order($this->customer(), 'awaiting_payment');
+        foreach ([6.5, null, 3.25] as $w) DB::table('order_boxes')->insert(['order_id' => $o->id, 'box_price' => 2400, 'weight' => $w]);
+        $this->assertSame(9.75, Order::find($o->id)->total_box_weight, 'by query');
+        $this->assertSame(9.75, Order::with('boxes')->find($o->id)->total_box_weight, 'from the loaded boxes (no query)');
+        $empty = $this->order($this->customer(['phone' => '+526640000001']), 'awaiting_payment');
+        $this->assertNull(Order::with('boxes')->find($empty->id)->total_box_weight);
+    }
 }

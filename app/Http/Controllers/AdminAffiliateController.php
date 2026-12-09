@@ -16,7 +16,8 @@ class AdminAffiliateController extends Controller
      */
     public function index(Request $request)
     {
-        $query = Affiliate::with('user:id,name,email,phone');
+        // the counts in the same query (were two queries per affiliate: 23 queries for a 3 KB page, 2026-12-09)
+        $query = Affiliate::with('user:id,name,email,phone')->withCount(['referrals', 'conversions']);
 
         // Filter by status
         if ($request->has('status')) {
@@ -63,8 +64,8 @@ class AdminAffiliateController extends Controller
                 'total_earnings' => (float) $affiliate->total_earnings,
                 'paid_earnings' => (float) $affiliate->paid_earnings,
                 'pending_earnings' => $affiliate->pending_earnings,
-                'referral_count' => $affiliate->referrals()->count(),
-                'conversion_count' => $affiliate->conversions()->count(),
+                'referral_count' => (int) $affiliate->referrals_count,
+                'conversion_count' => (int) $affiliate->conversions_count,
                 'user' => [
                     'id' => $affiliate->user->id,
                     'name' => $affiliate->user->name,

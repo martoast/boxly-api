@@ -642,7 +642,11 @@ class Order extends Model
      */
     public function calculateTotalBoxWeight(): ?float
     {
-        $totalWeight = $this->boxes()->whereNotNull('weight')->sum('weight');
+        // boxes already loaded (every list eager-loads them): add them up here — this accessor is appended to EVERY order, and the
+        // query per order was ~20 of the admin list's 29 queries (2026-12-09)
+        $totalWeight = $this->relationLoaded('boxes')
+            ? $this->boxes->whereNotNull('weight')->sum(fn ($b) => (float) $b->weight)
+            : $this->boxes()->whereNotNull('weight')->sum('weight');
         return $totalWeight > 0 ? round($totalWeight, 2) : null;
     }
 
