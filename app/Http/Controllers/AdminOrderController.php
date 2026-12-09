@@ -21,7 +21,7 @@ class AdminOrderController extends Controller
 {
     /**
      * PROOF OF PURCHASE BY AN ADMIN, at ANY status (2026-12-09, Alex: a paid customer sent her store receipts on WhatsApp and the
-     * customer's own upload refuses after packages_complete). POST /admin/orders/{order}/proofs (files[] PDF, ≤10 MB each) appends
+     * customer's own upload refuses after packages_complete). POST /admin/orders/{order}/proofs (files[] PDF, ≤25 MB each) appends
      * to the order's proof_of_purchase_files in the customer's own folder, exactly as her upload would; DELETE …/proofs/{index}
      * removes one added by mistake.
      */
@@ -29,7 +29,9 @@ class AdminOrderController extends Controller
     {
         $request->validate([
             'files' => 'required|array|min:1|max:20',
-            'files.*' => 'file|mimes:pdf|max:10240', // PDF only, as for the customer: legal needs the order-confirmation PDF
+            // PDF only, as for the customer (legal needs the order-confirmation PDF); up to 25 MB: a phone's PDF of photographed
+            // receipts runs 10–17 MB and the originals are kept as sent
+            'files.*' => 'file|mimes:pdf|max:25600',
         ], ['files.*.mimes' => 'Proof of purchase must be a PDF file.']);
         $user = $order->user;
         $storagePath = 'users/' . Str::slug($user->name) . "-{$user->id}/orders/{$order->order_number}/proofs";
