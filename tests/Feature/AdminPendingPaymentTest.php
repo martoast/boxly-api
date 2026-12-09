@@ -50,4 +50,10 @@ class AdminPendingPaymentTest extends LiveShoppingTestCase
         $this->assertEqualsCanonicalizing(['OWES-BOXES', 'OWES-LEGACY'], array_column($all, 'order_number'));
         $this->assertSame(6, $this->actingAs($admin)->getJson('/admin/orders?per_page=50')->json('data.total'), 'without the filter: all');
     }
+
+    public function test_responses_carry_server_timing(): void
+    {
+        $h = $this->actingAs(User::factory()->createQuietly(['role' => 'admin']))->getJson('/admin/orders?pending_payment=1')->assertOk()->headers->get('Server-Timing');
+        $this->assertMatchesRegularExpression('/^app;dur=[\d.]+, db;dur=[\d.]+, q;desc="\d+ queries"$/', (string) $h);
+    }
 }

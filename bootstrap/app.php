@@ -24,6 +24,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'search-events',      // public best-effort analytics logging
         ]);
         $middleware->append(JsonResponse::class);
+        $middleware->append(\App\Http\Middleware\ServerTiming::class); // app / db durations on every response
         $middleware->statefulApi();
         $middleware->alias([
             'admin' => \App\Http\Middleware\AdminMiddleware::class,
