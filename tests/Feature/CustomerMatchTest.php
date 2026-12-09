@@ -114,4 +114,23 @@ class CustomerMatchTest extends LiveShoppingTestCase
         $this->assertContains($fab->id, $ids('perez fabiola'));
         $this->assertContains($polet->id, $ids('polet@x.com'));
     }
+
+    public function test_the_finder_index_is_kept_as_an_opcache_file_per_customer_list(): void
+    {
+        config(['cache.default' => 'file']);
+        $dir = storage_path('framework/cache');
+        foreach (glob($dir . '/customer-finder-*.php') ?: [] as $f) @unlink($f);
+        User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores', 'street' => 'x', 'postal_code' => '1']);
+        $a = \App\Services\CustomerFinder::shared();
+        $this->assertSame('Polet Mata Flores', $a->rank('BOXLY POLET MATA FLORES')[0][1]['name']);
+        $files = glob($dir . '/customer-finder-*.php');
+        $this->assertCount(1, $files, 'written once');
+        app()->forgetInstance('customer-finder.at'); app()->forgetInstance(app('customer-finder.key'));
+        $this->assertSame('Polet Mata Flores', \App\Services\CustomerFinder::shared()->rank('polet mata')[0][1]['name'], 'read back from the file');
+        User::factory()->createQuietly(['role' => 'customer', 'name' => 'Ana Ruiz Lopez']); // a new list → a new file
+        app()->forgetInstance('customer-finder.at');
+        $this->assertSame('Ana Ruiz Lopez', \App\Services\CustomerFinder::shared()->rank('ana ruiz')[0][1]['name']);
+        $this->assertCount(2, glob($dir . '/customer-finder-*.php'));
+        foreach (glob($dir . '/customer-finder-*.php') ?: [] as $f) @unlink($f);
+    }
 }

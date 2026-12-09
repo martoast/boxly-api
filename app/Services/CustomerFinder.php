@@ -64,17 +64,36 @@ class CustomerFinder
             return app(app('customer-finder.key'));
         }
         app()->instance('customer-finder.at', time());
-        $v = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->selectRaw('COUNT(*) c, MAX(updated_at) u, SUM(id) s, SUM(LENGTH(name)) l')->first();
-        $o = \Illuminate\Support\Facades\Schema::hasTable('orders') ? \Illuminate\Support\Facades\DB::table('orders')->count() : 0;
-        $key = 'customer-finder:v2:' . md5(($v->c ?? 0) . '|' . ($v->u ?? '') . '|' . ($v->s ?? 0) . '|' . ($v->l ?? 0) . '|' . $o);
+        // the list's version in ONE query (customers + orders, which change who has orders)
+        $sql = "COUNT(*) c, MAX(updated_at) u, SUM(id) s, SUM(LENGTH(name)) l";
+        try {
+            $v = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->selectRaw($sql . ', (SELECT COUNT(*) FROM orders) o')->first();
+        } catch (\Throwable $e) { // no orders table (some tests)
+            $v = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->selectRaw($sql)->first();
+        }
+        $key = 'customer-finder:v3:' . md5(($v->c ?? 0) . '|' . ($v->u ?? '') . '|' . ($v->s ?? 0) . '|' . ($v->l ?? 0) . '|' . ($v->o ?? 0));
         // held by THIS app instance (one per request / job / test) — a process-wide static outlived its data in a long-running worker
         if (app()->bound($key)) return app($key);
-        // local disk, not the database cache: no DB round trip for a big blob (tests keep their in-memory store)
-        $store = config('cache.default') === 'array' ? 'array' : 'file';
-        $data = \Illuminate\Support\Facades\Cache::store($store)->remember($key, 600, function () {
+        $build = function () {
             $f = new self(self::customers());
             return ['users' => $f->users, 'tri' => $f->tri, 'df' => $f->df, 'n' => $f->n];
-        });
+        };
+        if (config('cache.default') === 'array') {
+            $data = \Illuminate\Support\Facades\Cache::store('array')->remember($key, 600, $build); // tests
+        } else {
+            // a PHP file per version: opcache keeps it compiled in shared memory, so loading the index costs ~nothing (the API runs
+            // every request as a fresh script — reading and unserializing a few MB from the file cache took ~80 ms per search).
+            // A new customer list = a new file name, so opcache (no timestamp checks) never serves an old one.
+            $dir = storage_path('framework/cache');
+            $path = $dir . '/customer-finder-' . md5($key) . '.php';
+            if (! is_file($path)) {
+                $tmp = $path . '.' . getmypid() . '.tmp';
+                file_put_contents($tmp, '<?php return ' . var_export($build(), true) . ';');
+                rename($tmp, $path); // atomic: a worker never includes half a file
+                foreach (glob($dir . '/customer-finder-*.php') ?: [] as $old) if ($old !== $path && filemtime($old) < time() - 600) @unlink($old);
+            }
+            $data = require $path;
+        }
         $f = new self([]);
         [$f->users, $f->tri, $f->df, $f->n] = [$data['users'], $data['tri'], $data['df'], $data['n']];
         if (app()->bound('customer-finder.key')) app()->forgetInstance(app('customer-finder.key')); // the previous list's index
