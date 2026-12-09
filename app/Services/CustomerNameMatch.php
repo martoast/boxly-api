@@ -80,32 +80,45 @@ class CustomerNameMatch
     }
 
     /**
-     * A LABEL'S NAME → its customer, with HOW SURE (Alex 2026-12-08: names differ between the label and the account — know which
-     * customer it is and when to be confident). From the phone's reader: name_lines [{text, score, source: barcode_2d|ocr_anchor|
-     * ocr_line|ocr_join}] ranked + the best line. A 2D-barcode name is the only one used; else the best line; only if it names
-     * nobody, the top 8 lines — sure/likely only when exactly ONE customer comes out of all of them.
-     * Returns [the line used, labelMatch() result].
+     * ONE PASS of the phone's reader → its customer (Neon's B2 rule, 0 wrong on the 185 gold labels). name_lines carry a source:
+     *  - a 2D-barcode name (barcode_2d / 2d) is the only one used;
+     *  - the ANCHOR tier (to_anchor / ocr_anchor / prefix_line: the lines by the warehouse address or with BOXLY/FGM), in order: the
+     *    first line that names someone (sure, likely or ambiguous) decides;
+     *  - the WHOLE-LABEL tier (full_label / ocr_line / ocr_join): sure only when every sure line agrees on ONE customer (2+ =
+     *    ambiguous); else the first ambiguous line; else likely only when exactly one customer is likely.
+     * Without lines, the best line (`name`) alone. Returns [the line used, labelMatch() result].
      */
     public static function pickName(array $out, $customers = null, ?array $aliases = null): array
     {
         $customers ??= User::where('role', User::ROLE_CUSTOMER)->get(['id', 'name']); // loaded once for every line
         $lines = array_values(array_filter(is_array($out['name_lines'] ?? null) ? $out['name_lines'] : [], fn ($l) => is_array($l) && is_string($l['text'] ?? null) && trim($l['text']) !== ''));
         $best = is_string($out['name'] ?? null) ? trim($out['name']) : '';
-        $twoD = collect($lines)->firstWhere('source', 'barcode_2d');
+        if (! $lines) return [$best ?: null, self::labelMatch($best, $customers, $aliases)];
+        $src = fn ($l) => strtolower((string) ($l['source'] ?? ''));
+        $twoD = collect($lines)->first(fn ($l) => in_array($src($l), ['barcode_2d', '2d'], true));
         if ($twoD) {
             $m = self::labelMatch($twoD['text'], $customers, $aliases);
             return [trim($twoD['text']), $m['status'] === 'matched' && $m['why'] === 'strict' ? ['why' => '2d'] + $m : $m];
         }
-        $first = self::labelMatch($best, $customers, $aliases);
-        if ($first['status'] !== 'none' || ! $lines) return [$best ?: null, $first];
-        $found = [];
-        foreach (array_slice($lines, 0, 8) as $l) {
+        foreach ($lines as $l) {
+            if (! in_array($src($l), ['to_anchor', 'ocr_anchor', 'prefix_line'], true)) continue;
             $m = self::labelMatch($l['text'], $customers, $aliases);
-            if ($m['status'] === 'ambiguous') return [trim($l['text']), $m];
-            if ($m['user_id']) $found[$m['user_id']] ??= [trim($l['text']), $m];
+            if ($m['status'] !== 'none') return [trim($l['text']), $m];
         }
-        if (count($found) === 1) return reset($found);
-        return [$best ?: null, count($found) ? self::result('ambiguous', null, 'ambiguous', array_keys($found)) : $first];
+        $sure = []; $ambiguous = null; $likely = [];
+        foreach ($lines as $l) {
+            if (in_array($src($l), ['to_anchor', 'ocr_anchor', 'prefix_line', 'barcode_2d', '2d'], true)) continue;
+            $m = self::labelMatch($l['text'], $customers, $aliases);
+            if ($m['status'] === 'matched') $sure[$m['user_id']] ??= [trim($l['text']), $m];
+            elseif ($m['status'] === 'ambiguous') $ambiguous ??= [trim($l['text']), $m];
+            elseif ($m['status'] === 'likely') $likely[$m['user_id']] ??= [trim($l['text']), $m];
+        }
+        if (count($sure) === 1) return reset($sure);
+        if (count($sure) >= 2) return [$best ?: null, self::result('ambiguous', null, 'ambiguous', array_keys($sure))];
+        if ($ambiguous) return $ambiguous;
+        if (count($likely) === 1) return reset($likely);
+        if (count($likely) >= 2) return [$best ?: null, self::result('ambiguous', null, 'ambiguous', array_keys($likely))];
+        return [$best ?: null, self::result('none', null, 'none')];
     }
 
     /**

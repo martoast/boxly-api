@@ -103,4 +103,19 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         ]]])->assertCreated();
         $this->assertSame(['matched', $polet->id, 'BOXLY POLET MATA FLORES'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.recipient_name')]);
     }
+
+    public function test_b2_tiers_anchor_first_then_whole_label_must_agree(): void
+    {
+        $polet = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Polet Mata Flores']);
+        $ana = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Ana Ruiz Lopez']);
+        $l = fn ($t, $s) => ['text' => $t, 'score' => 0.5, 'source' => $s];
+        $lines = [$l('NWSDMA', 'to_anchor')];
+        for ($i = 0; $i < 10; $i++) $lines[] = $l("FILLER $i TEXT", 'full_label');
+        $lines[] = $l('BOXLY Polet Mata Flores', 'full_label'); // past position 8: still found
+        $this->assertSame([$polet->id, 'matched'], [CustomerNameMatch::pickName(['name_lines' => $lines])[1]['user_id'], CustomerNameMatch::pickName(['name_lines' => $lines])[1]['status']]);
+        $lines[] = $l('Ana Ruiz Lopez', 'full_label'); // the whole label names two people: ask
+        $this->assertSame('ambiguous', CustomerNameMatch::pickName(['name_lines' => $lines])[1]['status']);
+        // an anchor line that names someone decides before the whole label
+        $this->assertSame($ana->id, CustomerNameMatch::pickName(['name_lines' => [$l('Ana Ruiz Lopez', 'prefix_line'), $l('Polet Mata Flores', 'full_label')]])[1]['user_id']);
+    }
 }

@@ -158,14 +158,14 @@ class AdminLabelScanController extends Controller
             'packages.*.confidence'            => 'nullable|string|max:10',
             'packages.*.needs_check'           => 'nullable|boolean',
             // the phone's own label reader (no OpenAI): ranked candidate lines for the recipient
-            'packages.*.name_lines'            => 'nullable|array|max:12',
+            'packages.*.name_lines'            => 'nullable|array|max:40',
             'packages.*.name_lines.*.text'     => 'required|string|max:255',
             'packages.*.name_lines.*.source'   => 'nullable|string|max:20',
             'packages.*.name_lines.*.score'    => 'nullable|numeric',
             // every rotation the phone read, in its order: tried until one names a customer (B2: rotate until matched)
             'packages.*.passes'                => 'nullable|array|max:4',
             'packages.*.passes.*.name'         => 'nullable|string|max:255',
-            'packages.*.passes.*.name_lines'   => 'nullable|array|max:12',
+            'packages.*.passes.*.name_lines'   => 'nullable|array|max:40',
             'packages.*.passes.*.name_lines.*.text'   => 'required|string|max:255',
             'packages.*.passes.*.name_lines.*.source' => 'nullable|string|max:20',
             'packages.*.passes.*.name_lines.*.score'  => 'nullable|numeric',
