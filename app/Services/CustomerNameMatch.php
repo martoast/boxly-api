@@ -129,6 +129,15 @@ class CustomerNameMatch
     public static function pickFromPasses(array $passes, $customers = null, ?array $aliases = null): array
     {
         $customers ??= self::customers();
+        if ($aliases === null) { // every remembered name the passes could hit, in ONE query (was one per line)
+            $texts = [];
+            foreach (array_slice($passes, 0, 4) as $p) {
+                if (! is_array($p)) continue;
+                if (is_string($p['name'] ?? null)) $texts[] = $p['name'];
+                foreach ((array) ($p['name_lines'] ?? []) as $l) if (is_array($l) && is_string($l['text'] ?? null)) $texts[] = $l['text'];
+            }
+            $aliases = self::aliasRows(array_map([self::class, 'aliasKey'], $texts));
+        }
         $first = null;
         foreach (array_slice($passes, 0, 4) as $p) {
             $r = self::pickName(is_array($p) ? $p : [], $customers, $aliases);
@@ -136,6 +145,51 @@ class CustomerNameMatch
             if ($r[1]['status'] !== 'none') return $r;
         }
         return $first ?? [null, self::result('none', null, 'none')];
+    }
+
+    /** Remembered names for these keys: key → [['user_id' => …, 'count' => …], …]. */
+    public static function aliasRows(array $keys): array
+    {
+        $keys = array_values(array_unique(array_filter($keys)));
+        if (! $keys) return [];
+        $out = [];
+        foreach (\App\Models\LabelNameAlias::whereIn('name_key', $keys)->get(['name_key', 'user_id', 'count']) as $r) {
+            $out[$r->name_key][] = ['user_id' => (int) $r->user_id, 'count' => (int) $r->count];
+        }
+        return $out;
+    }
+
+    /**
+     * SPEED (2026-12-08: 1–8 s per scan on the server, Alex: "the thing holding it back the most"). Every rule needs each written word
+     * to start with the same letter as a customer's word after folding (wordMatches skips any other), so only customers having a word
+     * that starts with the first written word's letter AND with the second's can match — an index of folded first letters cuts
+     * ~1,800 customers to a handful. Built once per customer list.
+     */
+    private static array $index = [];
+    private static array $byId = [];
+    private static function pool($customers, array $words)
+    {
+        $oid = spl_object_id($customers);
+        if (! isset(self::$index[$oid])) {
+            self::$index = []; // one list per request: never grows
+            self::$byId = [$oid => $customers->keyBy('id')->all()];
+            $by = [];
+            foreach ($customers as $u) {
+                foreach (preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY) as $h) {
+                    $c = substr(self::fold($h), 0, 1);
+                    if ($c !== '' && $c !== false) $by[$c][$u->id] = true;
+                }
+            }
+            self::$index[$oid] = $by;
+        }
+        $by = self::$index[$oid];
+        $ids = null;
+        foreach ($words as $w) {
+            $c = substr(self::fold($w), 0, 1);
+            $set = ($c === '' || $c === false) ? [] : ($by[$c] ?? []);
+            $ids = $ids === null ? $set : array_intersect_key($ids, $set);
+        }
+        return collect(array_intersect_key(self::$byId[$oid], $ids ?? []))->values(); // those customers, without scanning the list
     }
 
     /** The key a label name is remembered by: prefix off, accents off, lower case, single spaces. */
@@ -153,15 +207,19 @@ class CustomerNameMatch
      *    nickname, a missing surname: loose_only / partial_only) — the card shows that one customer to confirm with a tap.
      *  - UNSURE (ambiguous / none): two or more fit, or nobody — the card with candidates and search. Never a pre-pick: with two
      *    Fernando Garcias the strict rule's favourite was the WRONG one (2026-12-08 benchmark).
-     * Aliases: name_key → [user_id, …] (from label_name_aliases); null = read them.
+     * Aliases: name_key → [['user_id', 'count'], …] (aliasRows()); null = read them.
      */
     public static function labelMatch(?string $name, $customers = null, ?array $aliases = null): array
     {
         $name = self::stripLabelPrefix($name);
         if ($name === '') return self::result('none', null, 'none');
         $customers ??= self::customers();
-        $strict = $customers->filter(fn ($u) => self::expectMatches($u, ['name' => $name]))->pluck('id')->all();
-        $loose = $customers->filter(fn ($u) => self::looseMatches($u, $name))->pluck('id')->all();
+        // only customers who could possibly match (see pool()): the first written word, and the second (both must match in every rule
+        // but box prep's "one unsaved last surname", which needs 3+ words — the 2nd is never that last one)
+        $want = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii($name)), -1, PREG_SPLIT_NO_EMPTY), fn ($w) => strlen($w) > 2 && ! in_array($w, ['boxly', 'del', 'las', 'los'], true)));
+        $cands = $want ? self::pool($customers, array_slice($want, 0, 2)) : collect();
+        $strict = $cands->filter(fn ($u) => self::expectMatches($u, ['name' => $name]))->pluck('id')->all();
+        $loose = $cands->filter(fn ($u) => self::looseMatches($u, $name))->pluck('id')->all();
         $all = array_values(array_unique(array_merge($strict, $loose)));
         // ONE PERSON, TWO ACCOUNTS (Alex 2026-12-08: "it should just get one of the two"): every candidate shares one phone → their
         // main account (most orders). Different phones = different people (two Fernando Garcias, two Erick Gómez) → still asked.
@@ -169,8 +227,7 @@ class CustomerNameMatch
             return $strict ? self::result('matched', $main, 'same_person', $all) : self::result('likely', $main, 'same_person', $all);
         }
         $key = self::aliasKey($name);
-        $rows = $aliases !== null ? array_map(fn ($id) => ['user_id' => (int) $id, 'count' => 1], $aliases[$key] ?? [])
-            : \App\Models\LabelNameAlias::where('name_key', $key)->get(['user_id', 'count'])->map(fn ($r) => ['user_id' => (int) $r->user_id, 'count' => (int) $r->count])->all();
+        $rows = $aliases !== null ? ($aliases[$key] ?? []) : (self::aliasRows([$key])[$key] ?? []);
         $alias = array_values(array_unique(array_column($rows, 'user_id')));
         if (count($alias) >= 2 && ($main = self::samePerson($alias, $customers))) $alias = [$main]; // remembered for both accounts of one person
         // a remembered name: one customer only, at least two words, and nobody else could also be it now — or, when another customer
@@ -184,7 +241,7 @@ class CustomerNameMatch
         // weaker: the first name and one more written word — shown to confirm only when it is the ONLY such customer
         $w = array_values(array_filter(preg_split('/[^a-z0-9]+/', strtolower(Str::ascii($name)), -1, PREG_SPLIT_NO_EMPTY), fn ($x) => strlen($x) > 2));
         if (count($w) >= 2) {
-            $partial = $customers->filter(function ($u) use ($w) {
+            $partial = self::pool($customers, [$w[0]])->filter(function ($u) use ($w) {
                 $h = preg_split('/[^a-z0-9]+/', strtolower(Str::ascii((string) $u->name)), -1, PREG_SPLIT_NO_EMPTY);
                 return $h && self::wordMatches($w[0], [$h[0]], '') && count(array_filter(array_slice($w, 1), fn ($x) => self::wordMatches($x, $h, ''))) >= 1;
             })->pluck('id')->all();
