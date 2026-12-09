@@ -131,4 +131,15 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $this->assertStringNotContainsString('6641234567', $r->getContent());
         $this->assertSame($before, LabelScan::count());
     }
+
+    public function test_reader_model_is_private_and_staff_only(): void
+    {
+        $admin = User::factory()->createQuietly(['role' => 'admin']);
+        $this->actingAs($admin)->post('/admin/label-scans/reader-model', ['name' => 'rec.onnx', 'file' => UploadedFile::fake()->createWithContent('rec.onnx', 'ONNXBYTES')], ['Accept' => 'application/json'])
+            ->assertOk()->assertJsonPath('data.sha256', hash('sha256', 'ONNXBYTES'));
+        $this->assertSame('private', Storage::disk('spaces')->getVisibility('label-reader/rec.onnx'));
+        $this->assertSame('ONNXBYTES', $this->actingAs($admin)->get('/admin/label-scans/reader-model/rec.onnx')->assertOk()->streamedContent());
+        $this->actingAs($admin)->get('/admin/label-scans/reader-model/evil.php')->assertNotFound();
+        $this->actingAs(User::factory()->createQuietly(['role' => 'customer']))->get('/admin/label-scans/reader-model/rec.onnx')->assertForbidden();
+    }
 }

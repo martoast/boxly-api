@@ -614,6 +614,8 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::put('/{labelScan}', [AdminLabelScanController::class, 'update']);
             Route::post('/match-text', [AdminLabelScanController::class, 'matchText']);
+            Route::post('/reader-model', [AdminLabelScanController::class, 'storeReaderModel']);
+            Route::get('/reader-model/{name}', [AdminLabelScanController::class, 'readerModel']);
             Route::post('/{labelScan}/candidates', [AdminLabelScanController::class, 'candidates']);
             Route::delete('/{labelScan}', [AdminLabelScanController::class, 'destroy']);
         });
@@ -697,6 +699,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::put('/{labelScan}', [AdminLabelScanController::class, 'update']);
             Route::post('/match-text', [AdminLabelScanController::class, 'matchText']);
+            Route::get('/reader-model/{name}', [AdminLabelScanController::class, 'readerModel']);
             Route::post('/{labelScan}/candidates', [AdminLabelScanController::class, 'candidates']);
             Route::delete('/{labelScan}', [AdminLabelScanController::class, 'destroy']);
         });

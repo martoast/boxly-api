@@ -395,6 +395,38 @@ class AdminLabelScanController extends Controller
         ]]);
     }
 
+    /**
+     * THE PHONE READER'S MODEL FILES (2026-12-08). The fine-tuned recognizer learned our customers' names, so it is never a public
+     * file (the app's repo is public): it lives PRIVATE in Spaces and only signed-in staff get it, through the API.
+     * POST /admin/label-scans/reader-model {name, file} (admin) stores one; GET /admin|employee/label-scans/reader-model/{name}
+     * streams it (the phone caches it after the first load).
+     */
+    const READER_FILES = ['det.onnx', 'rec.onnx', 'dict.txt'];
+
+    public function storeReaderModel(Request $request)
+    {
+        abort_unless($request->user()?->role === User::ROLE_ADMIN, 403);
+        $v = $request->validate(['name' => 'required|in:' . implode(',', self::READER_FILES), 'file' => 'required|file|max:30720']);
+        $path = Storage::disk('spaces')->putFileAs('label-reader', $request->file('file'), $v['name'], ['visibility' => 'private']);
+        return response()->json(['success' => true, 'data' => ['name' => $v['name'], 'bytes' => $request->file('file')->getSize(), 'sha256' => hash_file('sha256', $request->file('file')->getRealPath()), 'path' => $path]]);
+    }
+
+    public function readerModel(string $name)
+    {
+        abort_unless(in_array($name, self::READER_FILES, true), 404);
+        $disk = Storage::disk('spaces');
+        abort_unless($disk->exists("label-reader/{$name}"), 404);
+        return response()->stream(function () use ($disk, $name) {
+            $in = $disk->readStream("label-reader/{$name}");
+            fpassthru($in);
+            fclose($in);
+        }, 200, [
+            'Content-Type' => str_ends_with($name, '.txt') ? 'text/plain; charset=utf-8' : 'application/octet-stream',
+            'Content-Length' => (string) $disk->size("label-reader/{$name}"),
+            'Cache-Control' => 'private, max-age=86400',
+        ]);
+    }
+
     /** Delete one package row (its photo stays in storage: another row from the same photo may use it). */
     public function destroy(Request $request, LabelScan $labelScan)
     {
