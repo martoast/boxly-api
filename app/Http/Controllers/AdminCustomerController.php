@@ -268,7 +268,10 @@ class AdminCustomerController extends Controller
             'success' => true,
             'data' => [
                 'customer' => $customer,
-                'stats' => $stats
+                'stats' => $stats,
+                // every change of the phone (chat / profile / admin), newest first — the team sees what was there before
+                'phone_changes' => \App\Models\PhoneChange::where('user_id', $customer->id)->latest('id')->limit(20)
+                    ->get(['id', 'old_phone', 'new_phone', 'source', 'conversation_id', 'created_at']),
             ]
         ]);
     }

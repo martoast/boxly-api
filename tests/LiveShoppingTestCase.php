@@ -39,6 +39,8 @@ abstract class LiveShoppingTestCase extends TestCase
         'database/migrations/2026_09_01_010000_add_source_to_search_events_table.php',
         'database/migrations/2026_09_03_000000_add_kind_to_live_shopping_sessions_table.php',
         'database/migrations/2026_09_29_000000_add_queued_at_to_live_shopping_sessions.php',
+        // every users.phone change writes a row (AppServiceProvider), so any test that saves a phone needs it
+        'database/migrations/2026_12_12_000000_create_phone_changes_table.php',
     ];
 
     protected function setUp(): void
@@ -100,7 +102,7 @@ abstract class LiveShoppingTestCase extends TestCase
         // "table already exists" on the first one that was missed. `migrations`
         // is dropped too so the whole chain re-runs.
         foreach ([
-            'live_shopping_webhook_receipts', 'live_shopping_sessions',
+            'phone_changes', 'live_shopping_webhook_receipts', 'live_shopping_sessions',
             'search_events', 'conversation_messages', 'conversations',
             'jobs', 'job_batches', 'failed_jobs',
             'password_reset_tokens', 'sessions', 'users',

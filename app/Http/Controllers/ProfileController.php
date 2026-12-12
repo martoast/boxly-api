@@ -224,4 +224,42 @@ class ProfileController extends Controller
             'data' => $stats
         ]);
     }
+
+    /**
+     * The signed-in customer's OWN WhatsApp number, from the AI chat ("here is my whatsapp in mexico, update my file", 2026-12-12).
+     * Only this account, never another: there is no user id in the request. A Mexican (+52, 10 digits) or US (+1, 10 digits)
+     * number only. The old number stays in phone_changes (AppServiceProvider), marked as the chat's.
+     */
+    public function updatePhone(Request $request)
+    {
+        $data = $request->validate([
+            'phone'           => 'required|string|max:25',
+            'conversation_id' => 'nullable|integer',
+        ]);
+        $user = $request->user();
+        // written with "+": the whole country code and 10 digits ("+52 663 328 03" is a cut-off number, not a Mexican one); without
+        // "+": 10 digits are Mexican, or 52 / 1 + 10 digits
+        $raw = trim($data['phone']);
+        $d = preg_replace('/\D+/', '', $raw);
+        $phone = match (true) {
+            preg_match('/^521(\d{10})$/', $d, $m) === 1 => '+52' . $m[1],
+            preg_match('/^(52|1)\d{10}$/', $d) === 1 => '+' . $d,
+            ! str_starts_with($raw, '+') && strlen($d) === 10 => '+52' . $d,
+            default => null,
+        };
+        if ($phone === null) {
+            return response()->json(['success' => false, 'error' => 'invalid_phone',
+                'message' => 'Un WhatsApp de México (+52) o de Estados Unidos (+1), de 10 dígitos.'], 422);
+        }
+        $old = $user->phone;
+        if ($old === $phone) {
+            return response()->json(['success' => true, 'changed' => false, 'phone' => $phone, 'old_phone' => $old]);
+        }
+        $request->attributes->set('phone_change_source', 'ai_chat');
+        $request->attributes->set('phone_change_conversation', $data['conversation_id'] ?? null);
+        $user->phone = $phone;
+        $user->save();
+
+        return response()->json(['success' => true, 'changed' => true, 'phone' => $user->phone, 'old_phone' => $old]);
+    }
 }

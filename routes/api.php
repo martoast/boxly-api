@@ -221,6 +221,8 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
     // AI shopping assistant — learned shopping profile (cross-chat memory)
     Route::get('/me/shopping-profile', [\App\Http\Controllers\ShoppingProfileController::class, 'show']);
     Route::put('/me/shopping-profile', [\App\Http\Controllers\ShoppingProfileController::class, 'update']);
+    // the AI chat saves the signed-in customer's OWN WhatsApp when they ask (old number kept in phone_changes)
+    Route::post('/me/phone', [ProfileController::class, 'updatePhone'])->middleware('throttle:10,1,me-phone');
 
     // Boxly Shopper (customer Chrome extension) adoption heartbeat. The web app
     // fires this when the extension announces itself, throttled to once a day
