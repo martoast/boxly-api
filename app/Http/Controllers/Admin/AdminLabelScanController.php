@@ -143,7 +143,11 @@ class AdminLabelScanController extends Controller
         }
 
         $validated = $request->validate([
-            'image'                            => 'required|image|mimes:jpeg,jpg,png,webp|max:10240',
+            // the photo may come later (POST label-scans/photo): on a weak warehouse signal the reading goes first, ~3 KB, so the
+            // box is saved and matched at once; the ~100 KB photo follows in the background (2026-12-13)
+            'image'                            => 'nullable|image|mimes:jpeg,jpg,png,webp|max:10240',
+            // how long this scan took on the phone (ms, bytes): see the timing column
+            'timing'                           => 'nullable|array',
             'batch'                            => 'nullable|string|max:40',
             'packages'                         => 'required|array|min:1|max:5',
             'packages.*.tracking_number'       => 'nullable|string|max:255',
@@ -191,19 +195,16 @@ class AdminLabelScanController extends Controller
             return response()->json(['success' => true, 'data' => array_values($existing), 'duplicate' => true]);
         }
 
-        try {
-            $file = $request->file('image');
-            $path = Storage::disk('spaces')->putFileAs(
-                'label-scans/' . now()->format('Y-m-d'),
-                $file,
-                Str::random(12) . '.' . $file->getClientOriginalExtension(),
-                'public'
-            );
-            $url = config('filesystems.disks.spaces.url') . '/' . $path;
-        } catch (\Exception $e) {
-            Log::error('Label scan image upload failed', ['error' => $e->getMessage()]);
-            return response()->json(['success' => false, 'message' => 'Image upload failed'], 500);
+        [$path, $url] = [null, null];
+        if ($request->hasFile('image')) {
+            try {
+                [$path, $url] = $this->putPhoto($request->file('image'));
+            } catch (\Exception $e) {
+                Log::error('Label scan image upload failed', ['error' => $e->getMessage()]);
+                return response()->json(['success' => false, 'message' => 'Image upload failed'], 500);
+            }
         }
+        $timing = $this->cleanTiming($request->input('timing'));
 
         $rows = [];
         $matcher = new LabelScanMatcher(); // the customer each label names (confident matches only)
@@ -234,6 +235,7 @@ class AdminLabelScanController extends Controller
                 'batch'       => $validated['batch'] ?? null,
                 'image_path'  => $path,
                 'image_url'   => $url,
+                'timing'      => $timing,
                 'created_by'  => $request->user()->id,
                 'location'    => $location,
             ])->load('creator:id,name');
@@ -541,6 +543,63 @@ class AdminLabelScanController extends Controller
     }
 
     /** An employee never edits or deletes the other warehouse's scans (404, as if it weren't there). */
+    /**
+     * The photo of scans already saved without one (store() first, ~3 KB; the photo follows in the background). One photo can
+     * hold several packages: every row of `ids` gets it. Only rows this user saved, still without a photo — a retry never
+     * replaces a photo. `timing` may add the photo's own upload time and size to each row.
+     */
+    public function photo(Request $request)
+    {
+        $data = $request->validate([
+            'image'   => 'required|image|mimes:jpeg,jpg,png,webp|max:10240',
+            'ids'     => 'required|array|min:1|max:5',
+            'ids.*'   => 'integer',
+            'timing'  => 'nullable|array',
+        ]);
+        $rows = LabelScan::whereIn('id', $data['ids'])->where('created_by', $request->user()->id)->get();
+        $todo = $rows->whereNull('image_path');
+        if ($todo->isEmpty()) {
+            return response()->json(['success' => true, 'data' => $rows->map->only(['id', 'image_url'])->values(), 'already' => true]);
+        }
+        try {
+            [$path, $url] = $this->putPhoto($request->file('image'));
+        } catch (\Exception $e) {
+            Log::error('Label scan photo upload failed', ['error' => $e->getMessage()]);
+            return response()->json(['success' => false, 'message' => 'Image upload failed'], 500);
+        }
+        $extra = $this->cleanTiming($request->input('timing')) ?? [];
+        foreach ($todo as $row) {
+            $row->update(['image_path' => $path, 'image_url' => $url, 'timing' => array_merge($row->timing ?? [], $extra) ?: null]);
+        }
+
+        return response()->json(['success' => true, 'data' => $rows->fresh()->map->only(['id', 'image_url'])->values()]);
+    }
+
+    /** @return array{0: string, 1: string} the stored path and public URL of a label photo */
+    private function putPhoto($file): array
+    {
+        $path = Storage::disk('spaces')->putFileAs(
+            'label-scans/' . now()->format('Y-m-d'),
+            $file,
+            Str::random(12) . '.' . ($file->getClientOriginalExtension() ?: 'jpg'),
+            'public'
+        );
+
+        return [$path, config('filesystems.disks.spaces.url') . '/' . $path];
+    }
+
+    /** The phone's timing: whole numbers only (ms / bytes / counts), at most 20 keys — it is a measurement, never content. */
+    private function cleanTiming($t): ?array
+    {
+        if (! is_array($t)) return null;
+        $out = [];
+        foreach (array_slice($t, 0, 20, true) as $k => $v) {
+            if (is_string($k) && preg_match('/^[a-z_]{1,30}$/', $k) && is_numeric($v)) $out[$k] = (int) round((float) $v);
+        }
+
+        return $out ?: null;
+    }
+
     private function ensureSameWarehouse(Request $request, LabelScan $labelScan): void
     {
         $user = $request->user();

@@ -32,6 +32,7 @@ class LabelScan extends Model
         'cleared_at',
         'image_path',
         'image_url',
+        'timing',
         'created_by',
     ];
 
@@ -39,6 +40,7 @@ class LabelScan extends Model
         'other_tracking'      => 'array',
         'store_order_numbers' => 'array',
         'barcodes'            => 'array',
+        'timing'              => 'array',
         'needs_check'         => 'boolean',
         'cleared_at'          => 'datetime',
     ];

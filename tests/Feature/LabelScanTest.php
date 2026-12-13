@@ -22,6 +22,7 @@ class LabelScanTest extends LiveShoppingTestCase
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_10_07_000000_create_label_scans_table.php', '--force' => true]);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_04_30_000000_create_personal_access_tokens_table.php', '--force' => true]);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_10_09_000000_add_warehouse_locations.php', '--force' => true]);
+        $this->artisan('migrate', ['--path' => 'database/migrations/2026_12_13_000000_add_timing_to_label_scans.php', '--force' => true]);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_11_25_000000_add_customer_match_to_label_scans.php', '--force' => true]);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_11_25_010000_add_cleared_at_to_label_scans.php', '--force' => true]);
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_12_09_000000_label_match_confidence.php', '--force' => true]);
@@ -292,10 +293,12 @@ class LabelScanTest extends LiveShoppingTestCase
         $this->upload($this->user('customer'), 'employee', [['recipient_name' => 'x']])->assertStatus(403);
     }
 
-    public function test_store_requires_an_image_and_at_least_one_package(): void
+    public function test_store_requires_at_least_one_package_and_the_photo_may_come_later(): void
     {
         $admin = $this->user('admin');
-        $this->actingAs($admin)->postJson('/admin/label-scans', ['packages' => json_encode([['recipient_name' => 'x']])])->assertStatus(422);
+        // 2026-12-13: the reading may come first, without its photo (POST label-scans/photo adds it) — weak warehouse signal
+        $this->actingAs($admin)->postJson('/admin/label-scans', ['packages' => json_encode([['recipient_name' => 'x']])])->assertCreated();
+        $this->actingAs($admin)->postJson('/admin/label-scans', ['packages' => []])->assertStatus(422);
         $this->upload($admin, 'admin', [])->assertStatus(422);
     }
 
