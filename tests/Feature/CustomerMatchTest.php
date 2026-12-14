@@ -15,7 +15,7 @@ class CustomerMatchTest extends LiveShoppingTestCase
         parent::setUp();
         $this->artisan('migrate', ['--path' => 'database/migrations/2026_04_29_000007_add_team_to_users.php', '--force' => true]);
         if (! \Illuminate\Support\Facades\Schema::hasTable('orders')) {
-            \Illuminate\Support\Facades\Schema::create('orders', function ($t) { $t->id(); $t->foreignId('user_id'); $t->string('order_number')->nullable(); $t->string('status')->nullable(); $t->timestamps(); });
+            \Illuminate\Support\Facades\Schema::create('orders', function ($t) { $t->id(); $t->foreignId('user_id'); $t->string('order_number')->nullable(); $t->string('status')->nullable(); $t->decimal('amount_paid', 10, 2)->nullable(); $t->timestamps(); });
         }
     }
 
@@ -132,5 +132,33 @@ class CustomerMatchTest extends LiveShoppingTestCase
         $this->assertSame('Ana Ruiz Lopez', \App\Services\CustomerFinder::shared()->rank('ana ruiz')[0][1]['name']);
         $this->assertCount(2, glob($dir . '/customer-finder-*.php'));
         foreach (glob($dir . '/customer-finder-*.php') ?: [] as $f) @unlink($f);
+    }
+
+    public function test_match_many_answers_each_person_like_match_in_one_call(): void
+    {
+        $p = $this->people();
+        $people = [['name' => 'Paulette Mataflores'], ['name' => 'Maria Lopez'], ['phone' => '6649999999'], []];
+        $admin = User::factory()->createQuietly(['role' => 'admin']);
+        $r = $this->actingAs($admin)->postJson('/admin/customers/match-many', ['people' => $people])->assertOk();
+        $d = $r->json('data');
+        $this->assertCount(4, $d);
+        // each entry is what /match says for that person
+        foreach ([0, 1, 2] as $i) {
+            $one = $this->actingAs($admin)->postJson('/admin/customers/match', $people[$i])->json();
+            $this->assertSame($one['match'], $d[$i]['match'], "person $i");
+            $this->assertSame($one['candidates'], $d[$i]['candidates'], "person $i");
+        }
+        // a sure match brings the customer and their orders; no match brings neither
+        $this->assertSame($p['polet']->id, $d[0]['customer']['customer']['id']);
+        $this->assertSame([], $d[0]['orders']['data']);
+        $this->assertNull($d[1]['customer']);
+        $this->assertSame($p['alma']->id, $d[2]['customer']['customer']['id']);
+        $this->assertSame('nothing_to_match', $d[3]['code']);
+        // the customers are read once for the whole call, not once per person
+        \Illuminate\Support\Facades\DB::enableQueryLog();
+        $this->actingAs($admin)->postJson('/admin/customers/match-many', ['people' => [['name' => 'Maria Lopez'], ['name' => 'Nobody Here'], ['email' => 'nope@x.com']]])->assertOk();
+        $loads = collect(\Illuminate\Support\Facades\DB::getQueryLog())->filter(fn ($q) => str_contains($q['query'], 'from "users" where "role" != ?'))->count();
+        $this->assertSame(1, $loads);
+        $this->actingAs($admin)->postJson('/admin/customers/match-many', ['people' => array_fill(0, 26, ['name' => 'x'])])->assertStatus(422);
     }
 }

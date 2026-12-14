@@ -17,13 +17,60 @@ class AdminCustomerMatchController extends Controller
     public function match(Request $request)
     {
         $data = $request->validate(['name' => 'nullable|string|max:255', 'phone' => 'nullable|string|max:40', 'email' => 'nullable|string|max:255']);
-        $name = trim($data['name'] ?? ''); $phone = trim($data['phone'] ?? ''); $email = strtolower(trim($data['email'] ?? ''));
-        if ($name === '' && $phone === '' && $email === '') {
+        $one = $this->matchOne($data, $this->people());
+        if ($one === null) {
             return response()->json(['success' => false, 'code' => 'nothing_to_match', 'message' => 'Give a name, phone or email.'], 422);
         }
+
+        return response()->json(['success' => true, ...$one]);
+    }
+
+    /**
+     * MANY AT ONCE (2026-12-14, Suite's box prep: a 7-customer list cost 17 calls, and 5 /match in parallel each waited ~1.4 s —
+     * every /match loads every customer and checks each name, on a small CPU). POST /admin/customers/match-many
+     * {people: [{name?, phone?, email?}, … ≤ 25]} → data: one entry per person, in order: what /match returns (match, candidates),
+     * plus for a sure match `customer` (= GET /admin/customers/{id} data) and `orders` (= GET …/{id}/orders data). The customers are
+     * loaded ONCE for the whole call. A person with nothing to match on gets {code: 'nothing_to_match', match: null, candidates: []}.
+     */
+    public function matchMany(Request $request)
+    {
+        $data = $request->validate([
+            'people'         => 'required|array|min:1|max:25',
+            'people.*.name'  => 'nullable|string|max:255',
+            'people.*.phone' => 'nullable|string|max:40',
+            'people.*.email' => 'nullable|string|max:255',
+        ]);
+        $users = $this->people();
+        $customers = app(AdminCustomerController::class);
+        $out = [];
+        foreach ((array) $request->input('people') as $person) { // validated above; the request's own list keeps an empty {} in its place
+            $person = is_array($person) ? $person : [];
+            $one = $this->matchOne($person, $users);
+            if ($one === null) { $out[] = ['code' => 'nothing_to_match', 'match' => null, 'candidates' => [], 'customer' => null, 'orders' => null]; continue; }
+            $user = $one['match'] ? User::find($one['match']['id']) : null;
+            $isCustomer = $user && $user->role === 'customer';
+            $out[] = [...$one,
+                'customer' => $isCustomer ? $customers->show($user)->getData(true)['data'] ?? null : null,
+                'orders'   => $isCustomer ? $customers->orders($user)->getData(true)['data'] ?? null : null,
+            ];
+        }
+
+        return response()->json(['success' => true, 'data' => $out]);
+    }
+
+    /** Everyone a box can belong to, once per request (the slow part of a match). */
+    private function people()
+    {
+        return User::query()->where('role', '!=', 'admin')->get(['id', 'name', 'phone', 'email']);
+    }
+
+    /** The /match rule for one person over `users`: ['match' => one | null, 'candidates' => [...]], or null with nothing to match on. */
+    private function matchOne(array $data, $users): ?array
+    {
+        $name = trim($data['name'] ?? ''); $phone = trim($data['phone'] ?? ''); $email = strtolower(trim($data['email'] ?? ''));
+        if ($name === '' && $phone === '' && $email === '') return null;
         $digits = fn ($p) => substr(preg_replace('/\D+/', '', (string) $p), -10);
         $want10 = strlen($digits($phone)) === 10 ? $digits($phone) : null;
-        $users = User::query()->where('role', '!=', 'admin')->get(['id', 'name', 'phone', 'email']);
 
         $byContact = $users->filter(fn ($u) => ($want10 && $digits($u->phone) === $want10) || ($email !== '' && strtolower((string) $u->email) === $email))->values();
         $byName = $name === '' ? collect() : $users->filter(fn ($u) => CustomerNameMatch::expectMatches($u, ['name' => $name]))->values();
@@ -53,6 +100,6 @@ class AdminCustomerMatchController extends Controller
             $match = $cands->firstWhere('id', $byName->first()->id);
         }
 
-        return response()->json(['success' => true, 'match' => $match, 'candidates' => $cands->take(10)->all()]);
+        return ['match' => $match, 'candidates' => $cands->take(10)->all()];
     }
 }
