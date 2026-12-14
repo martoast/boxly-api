@@ -476,7 +476,7 @@ class SearchEventController extends Controller
             'page'     => 'nullable|integer|min:1',
         ]);
 
-        $q = Conversation::query()->with('user:id,name,email,created_at')->withCount('messages');
+        $q = Conversation::withTrashed()->with('user:id,name,email,created_at')->withCount('messages'); // a chat the customer deleted stays in review
         $this->applyEventFilters($q, $v); // user_id / search / date filters (no type/query)
 
         $convos = $q->orderByDesc('last_message_at')->paginate($v['per_page'] ?? 50);
@@ -489,6 +489,8 @@ class SearchEventController extends Controller
             'user'            => $c->user ? ['id' => $c->user->id, 'name' => $c->user->name, 'email' => $c->user->email] : null,
             'last_message_at' => $c->last_message_at,
             'created_at'      => $c->created_at,
+            'deleted_at'      => $c->deleted_at,
+            'deleted_reason'  => $c->deleted_reason,
         ]);
 
         return response()->json(['success' => true, 'data' => $convos]);
@@ -504,7 +506,7 @@ class SearchEventController extends Controller
             'from' => 'nullable|date', 'to' => 'nullable|date', 'days' => 'nullable|integer|min:1|max:3650',
             'search' => 'nullable|string|max:120', 'user_id' => 'nullable|integer', 'include_internal' => 'nullable|boolean',
         ]);
-        $q = Conversation::query();
+        $q = Conversation::withTrashed();
         $this->applyEventFilters($q, $v);
         if (empty($v['include_internal'])) {
             $q->whereDoesntHave('user', fn ($u) => $u->where('email', 'like', '%boxlylab%'));
@@ -561,6 +563,8 @@ class SearchEventController extends Controller
             'id'         => $conversation->id,
             'title'      => $conversation->title,
             'created_at' => $conversation->created_at,
+            'deleted_at'     => $conversation->deleted_at,
+            'deleted_reason' => $conversation->deleted_reason,
             // Per-chat rolling memory (phase 2) — visible here so summaries can be QA'd.
             'running_summary'         => $conversation->running_summary,
             'summary_upto_message_id' => $conversation->summary_upto_message_id,

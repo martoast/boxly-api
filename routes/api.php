@@ -396,7 +396,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::get('/ai-search/conversations', [\App\Http\Controllers\SearchEventController::class, 'conversations']);
         Route::get('/ai-search/funnel', [\App\Http\Controllers\SearchEventController::class, 'funnel']);
         Route::get('/ai-search/export', [\App\Http\Controllers\SearchEventController::class, 'export']);
-        Route::get('/ai-search/thread/{conversation}', [\App\Http\Controllers\SearchEventController::class, 'thread']);
+        Route::get('/ai-search/thread/{conversation}', [\App\Http\Controllers\SearchEventController::class, 'thread'])->withTrashed();
 
         Route::get('/dashboard', [UnifiedAdminDashboardController::class, 'index']);
         Route::get('/dashboard/time-series', [UnifiedAdminDashboardController::class, 'timeSeries']);
@@ -849,7 +849,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::get('/ai-search/stats', [\App\Http\Controllers\SearchEventController::class, 'stats']);
         Route::get('/ai-search/events', [\App\Http\Controllers\SearchEventController::class, 'events']);
         Route::get('/ai-search/export', [\App\Http\Controllers\SearchEventController::class, 'export']);
-        Route::get('/ai-search/thread/{conversation}', [\App\Http\Controllers\SearchEventController::class, 'thread']);
+        Route::get('/ai-search/thread/{conversation}', [\App\Http\Controllers\SearchEventController::class, 'thread'])->withTrashed();
 
         Route::prefix('campaigns')->group(function () {
             Route::get('/', [AdminCampaignController::class, 'index']);

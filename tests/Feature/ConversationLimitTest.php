@@ -33,8 +33,12 @@ class ConversationLimitTest extends LiveShoppingTestCase
         $this->assertCount(10, $left);
         $this->assertContains($new, $left);
         $this->assertContains($ids[0], $left, 'a recently used chat stays, however old');
-        $this->assertNotContains($ids[1], $left, 'the least recently used chat is deleted');
-        $this->assertSame(0, \DB::table('conversation_messages')->where('conversation_id', $ids[1])->count(), 'its messages go with it');
+        $this->assertNotContains($ids[1], $left, 'the least recently used chat leaves their list');
+        // …but it is kept for the admin's review (Alex 2026-12-14), messages and all, marked why
+        $gone = Conversation::withTrashed()->find($ids[1]);
+        $this->assertNotNull($gone->deleted_at);
+        $this->assertSame('limit', $gone->deleted_reason);
+        $this->assertSame(1, \DB::table('conversation_messages')->where('conversation_id', $ids[1])->count(), 'its messages are kept');
         $this->assertNotNull(Conversation::find($theirs->id), 'another user\'s chats are never touched');
     }
 
@@ -46,5 +50,25 @@ class ConversationLimitTest extends LiveShoppingTestCase
         }
         $this->actingAs($owner)->postJson('/conversations', [])->assertCreated();
         $this->assertSame(6, Conversation::where('user_id', $owner->id)->count());
+    }
+
+    public function test_a_chat_the_customer_deletes_leaves_their_list_and_stays_in_admin_review(): void
+    {
+        $owner = User::factory()->createQuietly();
+        $c = Conversation::create(['user_id' => $owner->id, 'title' => 'mug west elm', 'last_message_at' => now()]);
+        $c->messages()->create(['role' => 'user', 'content' => ['parts' => [['type' => 'text', 'text' => 'quiero 2 tazas']]]]);
+
+        $this->actingAs($owner)->deleteJson("/conversations/{$c->id}")->assertOk();
+        // the customer: gone from their list, and the chat itself answers 404
+        $this->actingAs($owner)->getJson('/conversations')->assertOk()->assertJsonCount(0, 'data');
+        $this->actingAs($owner)->getJson("/conversations/{$c->id}")->assertNotFound();
+        // the admin: still in the review list and readable, marked deleted by the customer with the date
+        $this->app['auth']->forgetGuards();
+        $admin = User::factory()->createQuietly(['role' => 'admin']);
+        $row = collect($this->actingAs($admin)->getJson('/admin/ai-search/conversations')->assertOk()->json('data.data'))->firstWhere('id', $c->id);
+        $this->assertSame('customer', $row['deleted_reason']);
+        $this->assertNotNull($row['deleted_at']);
+        $this->actingAs($admin)->getJson("/admin/ai-search/thread/{$c->id}")->assertOk()
+            ->assertJsonPath('data.deleted_reason', 'customer')->assertJsonPath('data.messages.0.content.parts.0.text', 'quiero 2 tazas');
     }
 }

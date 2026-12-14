@@ -41,6 +41,8 @@ abstract class LiveShoppingTestCase extends TestCase
         'database/migrations/2026_09_29_000000_add_queued_at_to_live_shopping_sessions.php',
         // every users.phone change writes a row (AppServiceProvider), so any test that saves a phone needs it
         'database/migrations/2026_12_12_000000_create_phone_changes_table.php',
+        // chats are soft-deleted (kept for the admin's review)
+        'database/migrations/2026_12_14_000000_soft_delete_conversations.php',
     ];
 
     protected function setUp(): void

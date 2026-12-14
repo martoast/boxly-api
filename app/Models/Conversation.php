@@ -3,11 +3,15 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Conversation extends Model
 {
+    // deleted = gone from the customer's chats, kept for the admin's review (Alex 2026-12-14); deleted_reason: customer | limit
+    use SoftDeletes;
+
     protected $fillable = ['user_id', 'title', 'last_message_at', 'running_summary', 'summary_upto_message_id', 'summary_version', 'summary_updated_at'];
 
     protected $casts = [
@@ -27,12 +31,18 @@ class Conversation extends Model
         return $this->hasMany(ConversationMessage::class)->orderBy('id');
     }
 
+    /** Out of the customer's chats (they deleted it, or the 10-chat limit dropped it); the admin still reads it. */
+    public function removeFor(string $reason): void
+    {
+        $this->forceFill(['deleted_reason' => $reason])->saveQuietly();
+        $this->delete();
+    }
+
     /** A user keeps at most this many chats (Alex 2026-10-05: "cap it at a maximum of 10 … deletes the oldest one"). */
     public const MAX_PER_USER = 10;
 
     /**
-     * Delete the user's chats beyond MAX_PER_USER, least recently used first. Messages go with them (cascade);
-     * a purchase request, cart or live session that pointed at one keeps working with no chat (nullOnDelete).
+     * Drop the user's chats beyond MAX_PER_USER, least recently used first: out of their list (soft delete), kept for the admin.
      */
     public static function trimForUser(int $userId): int
     {
@@ -42,7 +52,7 @@ class Conversation extends Model
         if ($extra->isEmpty()) {
             return 0;
         }
-        static::whereIn('id', $extra)->get()->each->delete();
+        static::whereIn('id', $extra)->get()->each(fn ($c) => $c->removeFor('limit'));
 
         return $extra->count();
     }

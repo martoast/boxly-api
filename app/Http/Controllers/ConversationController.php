@@ -93,7 +93,7 @@ class ConversationController extends Controller
     public function destroy(Request $request, Conversation $conversation)
     {
         $this->authorizeOwner($request, $conversation);
-        $conversation->delete();
+        $conversation->removeFor('customer'); // gone from their chats; kept for the admin's review (Alex 2026-12-14)
 
         return response()->json(['success' => true]);
     }
