@@ -45,7 +45,7 @@ class BoxPrepBillTest extends LiveShoppingTestCase
             $t->timestamps();
         });
         Schema::create('order_boxes', function (Blueprint $t) {
-            $t->id(); $t->foreignId('order_id'); foreach (['stripe_price_id', 'stripe_product_id', 'box_size', 'box_name', 'currency', 'gia_path'] as $c) $t->string($c)->nullable();
+            $t->id(); $t->foreignId('order_id'); $t->string('box_size'); /* NOT NULL, as in production */ foreach (['stripe_price_id', 'stripe_product_id', 'box_name', 'currency', 'gia_path'] as $c) $t->string($c)->nullable();
             $t->decimal('box_price', 10, 2)->nullable(); $t->integer('quantity')->default(1); foreach (['length', 'width', 'height', 'weight'] as $c) $t->decimal($c, 10, 2)->nullable();
             $t->timestamps();
         });
@@ -59,6 +59,8 @@ class BoxPrepBillTest extends LiveShoppingTestCase
         $obj = fn (array $a) => json_decode(json_encode($a));
         $this->app->instance('boxly.stripe', (object) [
             'prices' => new class($test, $obj) { public function __construct(private $t, private $o) {} public function retrieve($id, $opts = []) { $this->t->calls[] = "price $id";
+                // Reduced Medium has no `type` metadata in Stripe (2026-12-15)
+                if ($id === 'price_reduced_medium') return ($this->o)(['id' => $id, 'unit_amount' => 300000, 'currency' => 'mxn', 'product' => ['id' => 'prod_rm', 'name' => 'Reduced Medium', 'metadata' => []]]);
                 return ($this->o)(['id' => $id, 'unit_amount' => 240000, 'currency' => 'mxn', 'product' => ['id' => 'prod_small', 'name' => 'Small Box', 'metadata' => ['type' => 'small']]]); } },
             'invoices' => new class($test, $obj) { public function __construct(private $t, private $o) {}
                 public function create($p, $opts = []) {
@@ -322,10 +324,22 @@ class BoxPrepBillTest extends LiveShoppingTestCase
     public function test_total_box_weight_is_the_same_from_loaded_boxes_and_from_the_query(): void
     {
         $o = $this->order($this->customer(), 'awaiting_payment');
-        foreach ([6.5, null, 3.25] as $w) DB::table('order_boxes')->insert(['order_id' => $o->id, 'box_price' => 2400, 'weight' => $w]);
+        foreach ([6.5, null, 3.25] as $w) DB::table('order_boxes')->insert(['order_id' => $o->id, 'box_size' => 'small', 'box_price' => 2400, 'weight' => $w]);
         $this->assertSame(9.75, Order::find($o->id)->total_box_weight, 'by query');
         $this->assertSame(9.75, Order::with('boxes')->find($o->id)->total_box_weight, 'from the loaded boxes (no query)');
         $empty = $this->order($this->customer(['phone' => '+526640000001']), 'awaiting_payment');
         $this->assertNull(Order::with('boxes')->find($empty->id)->total_box_weight);
+    }
+
+    public function test_a_box_product_without_a_type_is_billed_by_its_name(): void
+    {
+        // plan #17 box 3 (2026-12-15): a Reduced Medium failed with "box_size cannot be null"
+        $admin = $this->admin();
+        $c = $this->customer();
+        $this->order($c, 'awaiting_packages', [], items: 1, arrived: true);
+        $this->bill($admin, $c, ['boxes' => [['stripe_price_id' => 'price_reduced_medium', 'length' => 42, 'width' => 52, 'height' => 30, 'weight' => 8]]])->assertOk();
+        $this->assertSame('reduced-medium', DB::table('order_boxes')->value('box_size'));
+        $this->assertSame('Reduced Medium', DB::table('order_boxes')->value('box_name'));
+        $this->assertSame('extra-large', \App\Services\BoxInvoicer::boxSize((object) ['name' => 'Extra Large Box', 'metadata' => (object) []]));
     }
 }

@@ -45,7 +45,9 @@ class BoxInvoicer
             $entries[] = [
                 'stripe_price_id' => $stripePrice->id,
                 'stripe_product_id' => $stripePrice->product->id,
-                'box_size' => $stripePrice->product->metadata->type ?? null,
+                // the product's `type` metadata; a box product without one (Reduced Medium, 2026-12-15: "box_size cannot be null", box 3
+                // of plan #17 not billed) is named by its product name, "Reduced Medium" → reduced-medium — never empty
+                'box_size' => self::boxSize($stripePrice->product),
                 'box_name' => $stripePrice->product->name,
                 'box_price' => $boxPrice,
                 'currency' => $currency,
@@ -177,5 +179,15 @@ class BoxInvoicer
         }
 
         return $invoice->id;
+    }
+
+    /** A box product's size key: its Stripe `type` metadata, else its name as a slug without "Box" ("Reduced Medium" → reduced-medium). */
+    public static function boxSize($product): string
+    {
+        $type = trim((string) ($product->metadata->type ?? ''));
+        if ($type !== '') return $type;
+        $slug = \Illuminate\Support\Str::slug(preg_replace('/\s*\bbox\b\s*/i', ' ', (string) ($product->name ?? '')));
+
+        return $slug !== '' ? $slug : 'box';
     }
 }
