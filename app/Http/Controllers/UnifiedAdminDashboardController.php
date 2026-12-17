@@ -136,6 +136,22 @@ class UnifiedAdminDashboardController extends Controller
             ->selectRaw("DATE_FORMAT(created_at, '%Y-%m') as ym, COUNT(*) as cnt")
             ->groupBy('ym')->get()->keyBy('ym');
 
+        // SIGN-UP → FIRST PAID BOX (Alex 2026-12-17: "this is key"): per sign-up month, how many paid their first box (a shipping
+        // order with paid_at) within 60 days of signing up, and the days it took. A month's 60 days close 60 days after its end.
+        $activation = [];
+        $firstBoxes = DB::table('users as u')
+            ->leftJoin('orders as o', fn ($j) => $j->on('o.user_id', '=', 'u.id')->whereNotNull('o.paid_at')
+                ->where(fn ($w) => $w->where('o.order_type', 'shipping')->orWhereNull('o.order_type')))
+            ->where('u.role', 'customer')
+            ->groupBy('u.id', 'u.created_at')
+            ->select('u.created_at', DB::raw('MIN(o.paid_at) as first_paid'))
+            ->get();
+        foreach ($firstBoxes as $row) {
+            if (! $row->first_paid) continue;
+            $days = max(0, Carbon::parse($row->created_at)->diffInDays(Carbon::parse($row->first_paid), false));
+            if ($days <= 60) $activation[Carbon::parse($row->created_at)->format('Y-m')][] = (int) $days;
+        }
+
         // Per-month manual overrides.
         $manual = MonthlyManualMetric::all()
             ->keyBy(fn ($m) => sprintf('%04d-%02d', $m->year, $m->month));
@@ -190,6 +206,9 @@ class UnifiedAdminDashboardController extends Controller
                 'retained' => round($revenue - $monthExpenses - $draw, 2),
                 'new_customers' => $newCust,
                 'ad_spend' => round((float) ($adSpend[$key]->total ?? 0), 2),
+                'activated_60d' => count($activation[$key] ?? []),
+                'activation_days' => $activation[$key] ?? [],
+                'activation_complete' => $cursor->copy()->endOfMonth()->addDays(60)->lte(now()),
                 'cumulative_customers' => $cumulativeCustomers,
                 'sales_count' => (int) ($salesCount[$key]->cnt ?? 0),
                 'orders_count' => $orders,
