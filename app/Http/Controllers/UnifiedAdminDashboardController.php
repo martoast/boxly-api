@@ -1322,7 +1322,9 @@ class UnifiedAdminDashboardController extends Controller
             // Payment processing (Stripe). Real money taken off every card charge
             // before it ever reaches us — previously invisible to the P&L.
             'fees' => round($expensesQuery->clone()->where('category', 'fees')->sum('amount'), 2),
-            'misc' => round($expensesQuery->clone()->where('category', 'misc')->sum('amount'), 2),
+            // misc = every other category ('envios', 'gas' … typed in): left out, the profit card was $9,410 above the monthly chart
+            // (Dec 2026), which counts every business expense
+            'misc' => round($expensesQuery->clone()->whereNotIn('category', ['shipping', 'ads', 'software', 'office', 'po_box', 'fees'])->sum('amount'), 2),
         ];
         $calculatedTotalExpenses = array_sum($calculatedExpensesByCategory);
         $calculatedExpensesByCategory['total'] = round($calculatedTotalExpenses, 2);
@@ -1564,7 +1566,7 @@ class UnifiedAdminDashboardController extends Controller
 
         $rent = round((clone $q)->where('category', 'rent')->sum('amount'), 2);
         $food = round((clone $q)->where('category', 'food')->sum('amount'), 2);
-        $misc = round((clone $q)->where('category', 'misc')->sum('amount'), 2);
+        $misc = round((clone $q)->whereNotIn('category', ['rent', 'food'])->sum('amount'), 2); // every other category, as the chart counts it
 
         return [
             'rent' => $rent,
