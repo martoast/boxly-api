@@ -127,6 +127,10 @@ class UnifiedAdminDashboardController extends Controller
         $personal = BusinessExpense::personal()->selectRaw("DATE_FORMAT(expense_date, '%Y-%m') as ym, SUM(amount) as total")
             ->groupBy('ym')->get()->keyBy('ym');
 
+        // Ad spend (business 'ads' expenses) by month — against new customers on the ad-spend chart.
+        $adSpend = BusinessExpense::business()->where('category', 'ads')->selectRaw("DATE_FORMAT(expense_date, '%Y-%m') as ym, SUM(amount) as total")
+            ->groupBy('ym')->get()->keyBy('ym');
+
         // New customers by created_at month.
         $newCustomers = User::where('role', 'customer')
             ->selectRaw("DATE_FORMAT(created_at, '%Y-%m') as ym, COUNT(*) as cnt")
@@ -185,6 +189,7 @@ class UnifiedAdminDashboardController extends Controller
                 'founders_draw' => round($draw, 2),
                 'retained' => round($revenue - $monthExpenses - $draw, 2),
                 'new_customers' => $newCust,
+                'ad_spend' => round((float) ($adSpend[$key]->total ?? 0), 2),
                 'cumulative_customers' => $cumulativeCustomers,
                 'sales_count' => (int) ($salesCount[$key]->cnt ?? 0),
                 'orders_count' => $orders,
