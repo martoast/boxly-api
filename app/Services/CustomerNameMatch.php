@@ -123,7 +123,7 @@ class CustomerNameMatch
     /**
      * Every rotation the phone read ([{name, name_lines}], in its order): the first pass that names someone (sure, likely or
      * ambiguous) decides; none of them → none (B2: rotate until matched — the 0° pass can look like a name and still name
-     * nobody, 6 of 185 gold labels). Returns pickName()'s [line, match].
+     * nobody, 6 of 185 gold labels). Returns pickName()'s [line, match] and the index of the pass that decided (-1: none did).
      */
     public static function pickFromPasses(array $passes, $customers = null, ?array $aliases = null): array
     {
@@ -137,12 +137,12 @@ class CustomerNameMatch
             $aliases = self::aliasRows(array_map([self::class, 'aliasKey'], $texts));
         }
         $first = null;
-        foreach (array_slice($passes, 0, 4) as $p) {
+        foreach (array_slice($passes, 0, 4) as $i => $p) {
             $r = self::pickName(is_array($p) ? $p : [], $customers, $aliases);
             $first ??= $r;
-            if ($r[1]['status'] !== 'none') return $r;
+            if ($r[1]['status'] !== 'none') return [...$r, $i];
         }
-        return $first ?? [null, self::result('none', null, 'none')];
+        return [...($first ?? [null, self::result('none', null, 'none')]), -1];
     }
 
     /** Remembered names for these keys: key → [['user_id' => …, 'count' => …], …]. */

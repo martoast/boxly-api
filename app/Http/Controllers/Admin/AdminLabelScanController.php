@@ -214,11 +214,15 @@ class AdminLabelScanController extends Controller
                 $rows[] = $existing[$i];
                 continue;
             }
+            $rowTiming = $timing;
             // read on the phone (name_lines): the label rule — 2D name first, then the best line, then exactly one customer across the
             // lines; two possible customers stay a question for the card. Otherwise (the old AI read) the old matcher.
             if (! empty($package['name_lines']) || ! empty($package['passes'])) {
                 $passes = ! empty($package['passes']) ? $package['passes'] : [['name' => $package['recipient_name'] ?? null, 'name_lines' => $package['name_lines']]];
-                [$used, $match] = CustomerNameMatch::pickFromPasses($passes, null);
+                [$used, $match, $matchPass] = CustomerNameMatch::pickFromPasses($passes, null);
+                // which rotation named the customer (-1: none): with timing.first_priority it shows whether stopping after an upright
+                // first read would ever change the name (2026-12-18)
+                if ($rowTiming) $rowTiming += ['match_pass' => $matchPass, 'passes_sent' => count($passes)];
                 $package['recipient_name'] = $used ?? ($package['recipient_name'] ?? null);
                 // LIKELY keeps its one candidate as a suggestion for the card, never as the owner
                 $package['match_why'] = $match['why'];
@@ -235,7 +239,7 @@ class AdminLabelScanController extends Controller
                 'batch'       => $validated['batch'] ?? null,
                 'image_path'  => $path,
                 'image_url'   => $url,
-                'timing'      => $timing,
+                'timing'      => $rowTiming,
                 'created_by'  => $request->user()->id,
                 'location'    => $location,
             ])->load('creator:id,name');

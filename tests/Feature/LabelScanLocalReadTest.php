@@ -26,11 +26,11 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
 
     private ?User $admin = null;
 
-    private function upload(array $packages)
+    private function upload(array $packages, array $extra = [])
     {
         return $this->actingAs($this->admin ??= User::factory()->createQuietly(['role' => 'admin']))->post('/admin/label-scans', ['location' => 'san_diego', 'batch' => 'b',
             'image' => UploadedFile::fake()->createWithContent('l.jpg', base64_decode('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAAIAAgBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==')),
-            'packages' => json_encode($packages)], ['Accept' => 'application/json']);
+            'packages' => json_encode($packages)] + $extra, ['Accept' => 'application/json']);
     }
 
     public function test_the_phones_lines_are_matched_with_the_label_rule(): void
@@ -118,8 +118,10 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         $r = $this->upload([['tracking_number' => '1Z0201', 'recipient_name' => 'NWSDMA', 'passes' => [
             ['name' => 'NWSDMA', 'name_lines' => [$l('NWSDMA')]],                        // 0°: looks like a name, names nobody
             ['name' => 'BOXLY POLET MATA FLORES', 'name_lines' => [$l('BOXLY POLET MATA FLORES')]], // 90°
-        ]]])->assertCreated();
+        ]]], ['timing' => ['read_ms' => 2400, 'first_priority' => 1]])->assertCreated();
         $this->assertSame(['matched', $polet->id, 'BOXLY POLET MATA FLORES'], [$r->json('data.0.match_status'), $r->json('data.0.user_id'), $r->json('data.0.recipient_name')]);
+        // which rotation named her is kept with the timing (2026-12-18: would stopping after the first read change the name?)
+        $this->assertSame(['read_ms' => 2400, 'first_priority' => 1, 'match_pass' => 1, 'passes_sent' => 2], \App\Models\LabelScan::find($r->json('data.0.id'))->timing);
     }
 
     public function test_b2_tiers_anchor_first_then_whole_label_must_agree(): void
