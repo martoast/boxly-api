@@ -348,4 +348,43 @@ class Telemetry
 
         return ['days' => $days, 'errors' => $errs->count(), 'people_with_errors' => $errs->pluck('visitor_id')->unique()->count(), 'top' => $top, 'perf' => $perf];
     }
+
+    /**
+     * META ADS (click-to-message): per ad over the last $days — spend, impressions, clicks, conversations (Suite's insights), the
+     * people who wrote from it that are Boxly accounts (by phone or email), how many of them signed up after writing, and how many
+     * paid a box after writing.
+     */
+    public static function metaAds(int $days = 90): array
+    {
+        $since = now()->subDays($days)->toDateString();
+        $ads = [];
+        foreach (\Illuminate\Support\Facades\DB::table('meta_ad_insights')->where('date', '>=', $since)->orderBy('date')->get() as $r) {
+            $a = &$ads[$r->ad_id];
+            $a ??= ['ad_id' => $r->ad_id, 'spend' => 0.0, 'impressions' => 0, 'clicks' => 0, 'conversations' => 0, 'leads' => 0, 'accounts' => 0, 'signups' => 0, 'paid_box' => 0];
+            $a['ad_name'] = $r->ad_name; $a['campaign_name'] = $r->campaign_name;
+            $a['spend'] += (float) $r->spend_mxn; $a['impressions'] += $r->impressions; $a['clicks'] += $r->clicks; $a['conversations'] += $r->conversations_started;
+            unset($a);
+        }
+        $refs = \Illuminate\Support\Facades\DB::table('meta_ad_referrals')->where('first_message_at', '>=', $since)->get();
+        $byPhone = User::where('role', User::ROLE_CUSTOMER)->whereIn('phone', $refs->pluck('phone_e164')->filter()->unique())->get(['id', 'phone', 'created_at'])->keyBy('phone');
+        $byEmail = User::where('role', User::ROLE_CUSTOMER)->whereIn('email', $refs->pluck('email')->filter()->unique())->get(['id', 'email', 'created_at'])->keyBy(fn ($u) => mb_strtolower($u->email));
+        $boxes = self::paidBoxes();
+        foreach ($refs as $r) {
+            $a = &$ads[$r->ad_id];
+            $a ??= ['ad_id' => $r->ad_id, 'ad_name' => $r->ad_name, 'campaign_name' => $r->campaign_name, 'spend' => 0.0, 'impressions' => 0, 'clicks' => 0, 'conversations' => 0, 'leads' => 0, 'accounts' => 0, 'signups' => 0, 'paid_box' => 0];
+            $a['leads']++;
+            $u = ($r->phone_e164 ? $byPhone[$r->phone_e164] ?? null : null) ?? ($r->email ? $byEmail[$r->email] ?? null : null);
+            if ($u) {
+                $at = Carbon::parse($r->first_message_at);
+                $a['accounts']++;
+                if ($u->created_at->gte($at->copy()->subHour())) $a['signups']++;
+                if (collect($boxes[$u->id] ?? [])->contains(fn ($t) => $t->gte($at))) $a['paid_box']++;
+            }
+            unset($a);
+        }
+        $ads = array_values($ads);
+        usort($ads, fn ($x, $y) => $y['spend'] <=> $x['spend']);
+
+        return ['days' => $days, 'ads' => $ads, 'referrals_since' => \Illuminate\Support\Facades\DB::table('meta_ad_referrals')->min('first_message_at')];
+    }
 }

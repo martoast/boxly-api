@@ -403,6 +403,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::get('/ai-search/thread/{conversation}', [\App\Http\Controllers\SearchEventController::class, 'thread'])->withTrashed();
 
         Route::get('/telemetry', [\App\Http\Controllers\AdminTelemetryController::class, 'index']); // the Telemetry page
+        Route::post('/meta/ingest', [\App\Http\Controllers\AdminMetaAdsController::class, 'ingest']); // Suite's Meta feeds (boxly-meta-sync)
         Route::get('/dashboard', [UnifiedAdminDashboardController::class, 'index']);
         Route::get('/dashboard/time-series', [UnifiedAdminDashboardController::class, 'timeSeries']);
         Route::get('/dashboard/v3/overview', [UnifiedAdminDashboardController::class, 'v3Overview']);
