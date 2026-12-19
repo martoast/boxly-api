@@ -18,6 +18,13 @@ class AdminTelemetryController extends Controller
                 'repeat' => Telemetry::repeat($months),
                 'warehouse' => Telemetry::warehouse(12),
                 'visitors' => Telemetry::visitors(30),
+                'acquisition' => Telemetry::acquisition(90),
+                'signup_funnel' => Telemetry::signupFunnel(30),
+                'engagement' => Telemetry::engagement(),
+                'checkout' => Telemetry::checkout(30),
+                'features' => Telemetry::features(30),
+                'inactivity' => Telemetry::inactivity(),
+                'errors' => Telemetry::errors(14),
                 'generated_at' => now()->toIso8601String(),
             ];
         });

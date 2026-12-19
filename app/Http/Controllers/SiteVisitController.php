@@ -12,7 +12,7 @@ use Illuminate\Http\Request;
  */
 class SiteVisitController extends Controller
 {
-    private const BOT = '/bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|whatsapp\/|curl|wget|python|axios|node-fetch|monitor|pingdom/i';
+    public const BOT = '/bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|whatsapp\/|curl|wget|python|axios|node-fetch|monitor|pingdom/i';
 
     public function store(Request $request)
     {
@@ -54,6 +54,7 @@ class SiteVisitController extends Controller
             'user_id' => $v['user_id'] ?? null,
             'created_at' => now(),
         ]);
+        if (! empty($v['user_id'])) self::firstTouch((int) $v['user_id'], $v['visitor_id']);
 
         return response()->noContent();
     }
@@ -113,5 +114,19 @@ class SiteVisitController extends Controller
             if (preg_match($re, $ua)) return $n;
         }
         return null;
+    }
+
+    /**
+     * WHERE A CUSTOMER FIRST CAME FROM: the first time a new account (created in the last 2 days) is seen on a browser, that
+     * browser's first page view is written on the account (first_source, first_campaign, first_landing, first_seen_at) — whatever
+     * way they signed up (form, Google). Once only: never overwritten.
+     */
+    public static function firstTouch(int $userId, string $visitorId): void
+    {
+        $first = SiteVisit::where('visitor_id', $visitorId)->orderBy('id')->first(['source', 'utm_campaign', 'path', 'created_at']);
+        if (! $first) return;
+        \App\Models\User::whereKey($userId)->whereNull('first_source')->where('role', \App\Models\User::ROLE_CUSTOMER)
+            ->where('created_at', '>=', now()->subDays(2))
+            ->update(['first_source' => $first->source, 'first_campaign' => $first->utm_campaign, 'first_landing' => $first->path, 'first_seen_at' => $first->created_at]);
     }
 }

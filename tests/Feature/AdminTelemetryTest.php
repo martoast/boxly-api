@@ -15,13 +15,14 @@ class AdminTelemetryTest extends LiveShoppingTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        foreach (['label_scans', 'order_status_events', 'orders'] as $t) Schema::dropIfExists($t);
+        foreach (['label_scans', 'order_status_events', 'orders', 'purchase_requests'] as $t) Schema::dropIfExists($t);
+        Schema::create('purchase_requests', function (Blueprint $t) { $t->id(); $t->foreignId('user_id'); $t->timestamp('paid_at')->nullable(); $t->timestamps(); });
         Schema::create('orders', function (Blueprint $t) {
             $t->id(); $t->foreignId('user_id'); $t->string('status')->default('collecting'); $t->string('order_type')->nullable();
             $t->decimal('box_price', 10, 2)->nullable(); $t->timestamp('paid_at')->nullable(); $t->timestamps();
         });
         foreach (['2026_07_22_000000_create_order_status_events_table', '2026_10_07_000000_create_label_scans_table', '2026_10_09_000000_add_warehouse_locations', '2026_11_25_000000_add_customer_match_to_label_scans',
-            '2026_11_25_010000_add_cleared_at_to_label_scans', '2026_12_09_000000_label_match_confidence', '2026_12_13_000000_add_timing_to_label_scans', '2026_12_19_000000_create_site_visits_table'] as $m) {
+            '2026_11_25_010000_add_cleared_at_to_label_scans', '2026_12_09_000000_label_match_confidence', '2026_12_13_000000_add_timing_to_label_scans', '2026_12_19_000000_create_site_visits_table', '2026_12_19_010000_create_site_events_and_first_touch'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/$m.php", '--force' => true]);
         }
         $this->travelTo('2026-12-19 12:00:00');
@@ -104,5 +105,39 @@ class AdminTelemetryTest extends LiveShoppingTestCase
         $this->assertSame([2, 3], [$v['visitors'], $v['views']]);
         $this->assertSame(['instagram' => [1, 1], 'google' => [1, 0]], collect($v['sources'])->mapWithKeys(fn ($s) => [$s['source'] => [$s['visitors'], $s['signups']]])->all());
         $this->assertSame(['mobile' => 1, 'desktop' => 1], $v['devices']);
+    }
+
+    public function test_events_first_touch_and_the_new_sections(): void
+    {
+        $iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Safari/604.1';
+        $view = fn (array $b) => $this->postJson('/track/visit', $b + ['session_id' => 's1', 'ua' => $iphone])->assertNoContent();
+        $event = fn (array $b) => $this->postJson('/track/event', $b + ['visitor_id' => 'v1', 'session_id' => 's1', 'ua' => $iphone])->assertNoContent();
+        // a TikTok visitor lands, starts the sign-up, fails once on the email, then signs up
+        $view(['visitor_id' => 'v1', 'path' => '/', 'is_landing' => true, 'utm_source' => 'tiktok', 'utm_campaign' => 'dic-promo']);
+        $view(['visitor_id' => 'v1', 'path' => '/register']);
+        $event(['name' => 'signup_started', 'path' => '/register']);
+        $event(['name' => 'signup_failed', 'path' => '/register', 'props' => ['fields' => ['email']]]);
+        $event(['name' => 'signup_submitted', 'path' => '/register']);
+        $event(['name' => 'not_a_known_event']); // dropped
+        $event(['name' => 'js_error', 'path' => '/app', 'props' => ['message' => 'x is undefined', 'Bad Key' => 1]]);
+        $event(['name' => 'page_perf', 'path' => '/', 'props' => ['load_ms' => 2400, 'ttfb_ms' => 300]]);
+        $event(['name' => 'pay_clicked', 'path' => '/app/orders/1']);
+        $ana = User::factory()->createQuietly(['role' => 'customer']);
+        $view(['visitor_id' => 'v1', 'path' => '/app', 'user_id' => $ana->id]);
+        $this->assertSame(['tiktok', 'dic-promo', '/'], array_values($ana->fresh()->only(['first_source', 'first_campaign', 'first_landing'])));
+        // never overwritten by a later browser
+        $view(['visitor_id' => 'v9', 'path' => '/precios', 'is_landing' => true, 'referrer' => 'https://www.google.com/', 'user_id' => $ana->id]);
+        $this->assertSame('tiktok', $ana->fresh()->first_source);
+        $this->assertSame(6, \App\Models\SiteEvent::count(), 'the unknown name is not stored');
+        $this->assertSame(['message' => 'x is undefined'], \App\Models\SiteEvent::where('name', 'js_error')->first()->props);
+
+        $d = $this->actingAs(User::factory()->createQuietly(['role' => 'admin']))->getJson('/admin/telemetry')->assertOk()->json('data');
+        $this->assertSame([['source' => 'tiktok', 'signups' => 1, 'paid_box' => 0]], $d['acquisition']['sources']);
+        $f = $d['signup_funnel'];
+        $this->assertSame([2, 1, 1, 1, 1, ['email' => 1]], [$f['visitors'], $f['saw_register'], $f['started'], $f['submitted'], $f['failed'], $f['failed_fields']]);
+        $this->assertSame([1, 1], [$d['engagement']['active_7d'], $d['engagement']['active_30d']]);
+        $this->assertSame(1, $d['checkout']['pay_clickers']);
+        $this->assertSame(1, $d['errors']['errors']);
+        $this->assertEquals(2400, $d['errors']['perf']['mobile']['median_load_ms']);
     }
 }

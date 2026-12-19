@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Conversation;
 use App\Models\LabelScan;
 use App\Models\Order;
+use App\Models\SiteEvent;
 use App\Models\SiteVisit;
 use App\Models\OrderStatusEvent;
 use App\Models\User;
@@ -20,6 +21,8 @@ use Carbon\Carbon;
  *  - warehouse():  packages scanned per week and office, and how many matched a customer by themselves
  *  - visitors():   people on boxly.mx (Alex 2026-12-19: "like Google Analytics"): per day, by source, device, country, landing page,
  *                  and how many of each source signed up (site_visits, our own page views)
+ *  - acquisition() / signupFunnel() / engagement() / checkout() / features() / inactivity() / errors(): Alex's telemetry priorities
+ *    (2026-12-19) — from page views, the named events (site_events) and users.first_*, joined to what the database already knows
  * A month is 'Y-m'; a figure whose window is still open says so (complete: false).
  */
 class Telemetry
@@ -210,5 +213,139 @@ class Telemetry
             'countries' => array_slice($count('country'), 0, 10, true),
             'landings' => array_slice(array_map(fn ($p, $n) => ['path' => $p, 'sessions' => $n], array_keys($landings), $landings), 0, 10),
         ];
+    }
+
+    /** staff never count: every visitor id that ever carried a non-customer account */
+    private static function staffVisitors(): \Illuminate\Support\Collection
+    {
+        return SiteVisit::whereNotNull('user_id')->whereIn('user_id', User::where('role', '!=', User::ROLE_CUSTOMER)->select('id'))->distinct()->pluck('visitor_id')->flip();
+    }
+
+    /** By where customers first came from (users.first_source, since tracking started): sign-ups, and how many paid a box. */
+    public static function acquisition(int $days = 90): array
+    {
+        $boxes = self::paidBoxes();
+        $out = [];
+        User::where('role', User::ROLE_CUSTOMER)->whereNotNull('first_source')->where('created_at', '>=', now()->subDays($days))
+            ->get(['id', 'first_source'])->each(function ($u) use (&$out, $boxes) {
+                $s = $u->first_source;
+                $out[$s] ??= ['source' => $s, 'signups' => 0, 'paid_box' => 0];
+                $out[$s]['signups']++;
+                if (! empty($boxes[$u->id])) $out[$s]['paid_box']++;
+            });
+        usort($out, fn ($a, $b) => $b['signups'] <=> $a['signups']);
+        $untracked = User::where('role', User::ROLE_CUSTOMER)->whereNull('first_source')->where('created_at', '>=', now()->subDays($days))->count();
+
+        return ['days' => $days, 'sources' => array_values($out), 'untracked_signups' => $untracked];
+    }
+
+    /** The sign-up path over the last $days: visitors → saw /register → started → sent → accounts → first box. */
+    public static function signupFunnel(int $days = 30): array
+    {
+        $since = now()->subDays($days);
+        $staff = self::staffVisitors();
+        $visitors = SiteVisit::where('created_at', '>=', $since)->distinct()->pluck('visitor_id')->reject(fn ($v) => isset($staff[$v]))->count();
+        $sawRegister = SiteVisit::where('created_at', '>=', $since)->where('path', 'like', '/register%')->distinct()->pluck('visitor_id')->count();
+        $ev = fn (string $n) => SiteEvent::where('name', $n)->where('created_at', '>=', $since)->distinct()->pluck('visitor_id')->count();
+        $failed = SiteEvent::where('name', 'signup_failed')->where('created_at', '>=', $since)->get(['props'])
+            ->flatMap(fn ($e) => (array) ($e->props['fields'] ?? ['network']))->countBy()->sortDesc()->take(6)->all();
+        $accounts = User::where('role', User::ROLE_CUSTOMER)->where('created_at', '>=', $since)->get(['id']);
+        $boxes = self::paidBoxes();
+
+        return [
+            'days' => $days,
+            'visitors' => $visitors,
+            'saw_register' => $sawRegister,
+            'started' => $ev('signup_started'),
+            'submitted' => $ev('signup_submitted'),
+            'google' => $ev('signup_google'),
+            'failed' => $ev('signup_failed'),
+            'failed_fields' => $failed,
+            'accounts' => $accounts->count(),
+            'paid_box' => $accounts->filter(fn ($u) => ! empty($boxes[$u->id]))->count(),
+        ];
+    }
+
+    /** Logged-in customers using their account (/app pages): active in 7 and 30 days, sessions each, the sections they open. */
+    public static function engagement(): array
+    {
+        $rows = SiteVisit::where('created_at', '>=', now()->subDays(30))->where('path', 'like', '/app%')->whereNotNull('user_id')
+            ->whereIn('user_id', User::where('role', User::ROLE_CUSTOMER)->select('id'))->get(['user_id', 'session_id', 'path', 'created_at']);
+        $week = $rows->where('created_at', '>=', now()->subDays(7));
+        $sections = $rows->groupBy(fn ($r) => implode('/', array_slice(explode('/', trim($r->path, '/')), 0, 2)) ?: 'app')
+            ->map(fn ($g) => $g->pluck('user_id')->unique()->count())->sortDesc()->take(8)->all();
+        $perUser = $rows->groupBy('user_id')->map(fn ($g) => $g->pluck('session_id')->unique()->count())->values()->all();
+
+        return ['active_7d' => $week->pluck('user_id')->unique()->count(), 'active_30d' => $rows->pluck('user_id')->unique()->count(),
+            'median_sessions_30d' => self::median($perUser), 'sections' => $sections];
+    }
+
+    /** Paying, last $days: who opened a payment link (pay_clicked) against what was actually paid. */
+    public static function checkout(int $days = 30): array
+    {
+        $since = now()->subDays($days);
+        $clicks = SiteEvent::where('name', 'pay_clicked')->where('created_at', '>=', $since)->get(['visitor_id', 'user_id']);
+
+        return [
+            'days' => $days,
+            'pay_clicks' => $clicks->count(),
+            'pay_clickers' => $clicks->pluck('visitor_id')->unique()->count(),
+            'boxes_paid' => Order::where('paid_at', '>=', $since)->where(fn ($w) => $w->where('order_type', 'shipping')->orWhereNull('order_type'))->count(),
+            'purchases_paid' => \App\Models\PurchaseRequest::where('paid_at', '>=', $since)->count(),
+            'invoices_open' => Order::where('status', Order::STATUS_AWAITING_PAYMENT)->whereNull('paid_at')->count(),
+        ];
+    }
+
+    /** Features, last $days: people who used each (named events + what the database records). */
+    public static function features(int $days = 30): array
+    {
+        $since = now()->subDays($days);
+        $ev = fn (string $n) => ['uses' => SiteEvent::where('name', $n)->where('created_at', '>=', $since)->count(),
+            'people' => SiteEvent::where('name', $n)->where('created_at', '>=', $since)->distinct()->pluck('visitor_id')->count()];
+        $chats = Conversation::withTrashed()->where('created_at', '>=', $since)->whereHas('user', fn ($u) => $u->where('role', User::ROLE_CUSTOMER)->where('email', 'not like', '%boxlylab%'));
+
+        return [
+            'days' => $days,
+            'estimator' => $ev('estimate_made'),
+            'whatsapp' => $ev('whatsapp_clicked'),
+            'ai_search' => ['uses' => (clone $chats)->count(), 'people' => (clone $chats)->distinct()->pluck('user_id')->count()],
+            'quote_requests' => ['uses' => \App\Models\PurchaseRequest::where('created_at', '>=', $since)->count(),
+                'people' => \App\Models\PurchaseRequest::where('created_at', '>=', $since)->distinct()->pluck('user_id')->count()],
+        ];
+    }
+
+    /** Customers who have paid a box: buying (a box in 60 days), visiting without buying (seen in 30 days), or gone. */
+    public static function inactivity(): array
+    {
+        $boxes = self::paidBoxes();
+        $seen = SiteVisit::where('created_at', '>=', now()->subDays(30))->whereNotNull('user_id')->distinct()->pluck('user_id')->flip();
+        $out = ['buying' => 0, 'visiting' => 0, 'gone' => 0, 'reactivated_30d' => 0];
+        foreach ($boxes as $uid => $times) {
+            $last = end($times);
+            if ($last->gte(now()->subDays(60))) $out['buying']++;
+            elseif (isset($seen[$uid])) $out['visiting']++;
+            else $out['gone']++;
+            // came back: a box in the last 30 days after 90+ days without one
+            $n = count($times);
+            if ($n >= 2 && $times[$n - 1]->gte(now()->subDays(30)) && $times[$n - 2]->diffInDays($times[$n - 1]) > 90) $out['reactivated_30d']++;
+        }
+        $out['tracking_since'] = SiteVisit::min('created_at');
+
+        return $out;
+    }
+
+    /** Page errors (js_error) and load times (page_perf) over the last $days. */
+    public static function errors(int $days = 14): array
+    {
+        $since = now()->subDays($days);
+        $errs = SiteEvent::where('name', 'js_error')->where('created_at', '>=', $since)->get(['visitor_id', 'path', 'props', 'created_at']);
+        $top = $errs->groupBy(fn ($e) => mb_substr((string) ($e->props['message'] ?? '?'), 0, 120))
+            ->map(fn ($g, $m) => ['message' => $m, 'count' => $g->count(), 'people' => $g->pluck('visitor_id')->unique()->count(), 'path' => $g->last()->path, 'last' => $g->last()->created_at->toIso8601String()])
+            ->sortByDesc('count')->take(8)->values()->all();
+        $perf = SiteEvent::where('name', 'page_perf')->where('created_at', '>=', $since)->get(['device', 'props'])->groupBy('device')
+            ->map(fn ($g) => ['median_load_ms' => self::median($g->map(fn ($e) => $e->props['load_ms'] ?? null)->filter()->values()->all()),
+                'median_ttfb_ms' => self::median($g->map(fn ($e) => $e->props['ttfb_ms'] ?? null)->filter()->values()->all()), 'pages' => $g->count()])->all();
+
+        return ['days' => $days, 'errors' => $errs->count(), 'people_with_errors' => $errs->pluck('visitor_id')->unique()->count(), 'top' => $top, 'perf' => $perf];
     }
 }
