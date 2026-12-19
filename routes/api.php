@@ -398,6 +398,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::get('/ai-search/export', [\App\Http\Controllers\SearchEventController::class, 'export']);
         Route::get('/ai-search/thread/{conversation}', [\App\Http\Controllers\SearchEventController::class, 'thread'])->withTrashed();
 
+        Route::get('/telemetry', [\App\Http\Controllers\AdminTelemetryController::class, 'index']); // the Telemetry page
         Route::get('/dashboard', [UnifiedAdminDashboardController::class, 'index']);
         Route::get('/dashboard/time-series', [UnifiedAdminDashboardController::class, 'timeSeries']);
         Route::get('/dashboard/v3/overview', [UnifiedAdminDashboardController::class, 'v3Overview']);
