@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Conversation;
 use App\Models\LabelScan;
 use App\Models\Order;
+use App\Models\SiteVisit;
 use App\Models\OrderStatusEvent;
 use App\Models\User;
 use Carbon\Carbon;
@@ -17,6 +18,8 @@ use Carbon\Carbon;
  *  - orderFlow():  how long orders sit in each step (order_status_events), and the unpaid invoices by age
  *  - repeat():     customers who come back: a 2nd box within 90 days of the first, and how many boxes each customer paid
  *  - warehouse():  packages scanned per week and office, and how many matched a customer by themselves
+ *  - visitors():   people on boxly.mx (Alex 2026-12-19: "like Google Analytics"): per day, by source, device, country, landing page,
+ *                  and how many of each source signed up (site_visits, our own page views)
  * A month is 'Y-m'; a figure whose window is still open says so (complete: false).
  */
 class Telemetry
@@ -156,5 +159,56 @@ class Telemetry
         });
 
         return array_values($rows);
+    }
+
+    public static function visitors(int $days = 30): array
+    {
+        $since = now()->startOfDay()->subDays($days - 1);
+        // staff browsing the site is not a visitor: every visitor id that ever carried a non-customer account is left out
+        $staff = SiteVisit::whereNotNull('user_id')->whereIn('user_id', User::where('role', '!=', User::ROLE_CUSTOMER)->select('id'))->distinct()->pluck('visitor_id')->flip();
+        $rows = SiteVisit::where('created_at', '>=', $since)->orderBy('id')
+            ->get(['visitor_id', 'session_id', 'is_landing', 'path', 'source', 'device', 'os', 'browser', 'country', 'user_id', 'created_at'])
+            ->reject(fn ($r) => isset($staff[$r->visitor_id]));
+
+        $daily = [];
+        for ($i = 0; $i < $days; $i++) $daily[$since->copy()->addDays($i)->format('Y-m-d')] = ['day' => $since->copy()->addDays($i)->format('Y-m-d'), 'visitors' => [], 'views' => 0];
+        $first = []; // visitor → their first row in the window (source, device, country)
+        $landings = [];
+        $userOf = [];
+        foreach ($rows as $r) {
+            $d = $r->created_at->format('Y-m-d');
+            if (isset($daily[$d])) { $daily[$d]['visitors'][$r->visitor_id] = true; $daily[$d]['views']++; }
+            $first[$r->visitor_id] ??= $r;
+            if ($r->is_landing) $landings[$r->path] = ($landings[$r->path] ?? 0) + 1;
+            if ($r->user_id) $userOf[$r->visitor_id] ??= $r->user_id;
+        }
+        // a visitor "signed up" when the account their visits later carried was created after their first visit
+        $created = User::whereIn('id', array_values($userOf))->pluck('created_at', 'id');
+        $count = fn (string $key) => collect($first)->countBy(fn ($r) => $r->{$key} ?: 'unknown')->sortDesc()->all();
+        $sources = [];
+        foreach ($first as $vid => $r) {
+            $s = $r->source;
+            $sources[$s] ??= ['source' => $s, 'visitors' => 0, 'signups' => 0];
+            $sources[$s]['visitors']++;
+            $uid = $userOf[$vid] ?? null;
+            if ($uid && isset($created[$uid]) && Carbon::parse($created[$uid])->gte($r->created_at->copy()->subMinutes(5))) $sources[$s]['signups']++;
+        }
+        usort($sources, fn ($a, $b) => $b['visitors'] <=> $a['visitors']);
+        arsort($landings);
+
+        return [
+            'days' => $days,
+            'since' => SiteVisit::min('created_at'),
+            'daily' => array_values(array_map(fn ($d) => ['day' => $d['day'], 'visitors' => count($d['visitors']), 'views' => $d['views']], $daily)),
+            'visitors' => count($first),
+            'views' => $rows->count(),
+            'sessions' => $rows->pluck('session_id')->unique()->count(),
+            'sources' => array_slice($sources, 0, 12),
+            'devices' => $count('device'),
+            'os' => $count('os'),
+            'browsers' => $count('browser'),
+            'countries' => array_slice($count('country'), 0, 10, true),
+            'landings' => array_slice(array_map(fn ($p, $n) => ['path' => $p, 'sessions' => $n], array_keys($landings), $landings), 0, 10),
+        ];
     }
 }

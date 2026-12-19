@@ -1,0 +1,117 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\SiteVisit;
+use Illuminate\Http\Request;
+
+/**
+ * POST /track/visit — one page view on boxly.mx, sent by the site's own server route (server/api/track.post.ts), which adds the
+ * visitor's country and passes the browser's user agent. Bots are dropped; only device / OS / browser are kept from the agent.
+ * Always 204: a page view never fails a page.
+ */
+class SiteVisitController extends Controller
+{
+    private const BOT = '/bot|crawl|spider|slurp|headless|lighthouse|preview|facebookexternalhit|whatsapp\/|curl|wget|python|axios|node-fetch|monitor|pingdom/i';
+
+    public function store(Request $request)
+    {
+        $v = $request->validate([
+            'visitor_id' => 'required|string|max:40',
+            'session_id' => 'required|string|max:40',
+            'is_landing' => 'nullable|boolean',
+            'path' => 'required|string|max:1000',
+            'referrer' => 'nullable|string|max:1000',
+            'utm_source' => 'nullable|string|max:200',
+            'utm_medium' => 'nullable|string|max:200',
+            'utm_campaign' => 'nullable|string|max:200',
+            'click' => 'nullable|string|in:fbclid,gclid,ttclid',
+            'ua' => 'nullable|string|max:600',
+            'country' => 'nullable|string|max:2',
+            'region' => 'nullable|string|max:60',
+            'user_id' => 'nullable|integer',
+        ]);
+        $ua = (string) ($v['ua'] ?? '');
+        if ($ua === '' || preg_match(self::BOT, $ua)) return response()->noContent();
+
+        $refHost = self::host($v['referrer'] ?? null);
+        if ($refHost && preg_match('/(^|\.)boxly\.mx$/', $refHost)) $refHost = null; // moving inside the site
+        SiteVisit::create([
+            'visitor_id' => $v['visitor_id'],
+            'session_id' => $v['session_id'],
+            'is_landing' => (bool) ($v['is_landing'] ?? false),
+            'path' => mb_substr(strtok($v['path'], '?') ?: '/', 0, 255),
+            'referrer_host' => $refHost ? mb_substr($refHost, 0, 120) : null,
+            'utm_source' => self::cut($v['utm_source'] ?? null, 80),
+            'utm_medium' => self::cut($v['utm_medium'] ?? null, 80),
+            'utm_campaign' => self::cut($v['utm_campaign'] ?? null, 120),
+            'source' => self::source($v['utm_source'] ?? null, $refHost, $v['click'] ?? null),
+            'device' => self::device($ua),
+            'os' => self::os($ua),
+            'browser' => self::browser($ua),
+            'country' => isset($v['country']) ? strtoupper($v['country']) : null,
+            'region' => $v['region'] ?? null,
+            'user_id' => $v['user_id'] ?? null,
+            'created_at' => now(),
+        ]);
+
+        return response()->noContent();
+    }
+
+    private static function cut(?string $s, int $n): ?string
+    {
+        $s = trim((string) $s);
+        return $s === '' ? null : mb_substr(mb_strtolower($s), 0, $n);
+    }
+
+    private static function host(?string $url): ?string
+    {
+        $h = $url ? parse_url($url, PHP_URL_HOST) : null;
+        return $h ? preg_replace('/^www\./', '', mb_strtolower($h)) : null;
+    }
+
+    /** Where the visit came from, grouped for the admin: the utm tag first, then the ad click id, then the referring site. */
+    public static function source(?string $utm, ?string $refHost, ?string $click): string
+    {
+        $map = [
+            'facebook' => '/^(fb|facebook|meta)|facebook\.com$|fb\.me$/',
+            'instagram' => '/^(ig|instagram)|instagram\.com$/',
+            'tiktok' => '/tiktok/',
+            'google' => '/^google|(^|\.)google\.[a-z.]+$|googleadservices/',
+            'whatsapp' => '/whatsapp|^wa\.me$|^wa$/',
+            'email' => '/^(email|e-mail|newsletter|mail|mailgun|campaign)|mail\.|outlook\.|gmail/',
+            'youtube' => '/youtube|youtu\.be/',
+            'chatgpt' => '/chatgpt|openai/',
+            'bing' => '/bing\.com$|^bing/',
+        ];
+        foreach ([mb_strtolower(trim((string) $utm)), $click === 'fbclid' ? 'facebook' : ($click === 'gclid' ? 'google' : ($click === 'ttclid' ? 'tiktok' : '')), (string) $refHost] as $s) {
+            if ($s === '') continue;
+            foreach ($map as $name => $re) if (preg_match($re, $s)) return $name;
+        }
+        if ($utm) return mb_substr(mb_strtolower(trim($utm)), 0, 40);
+        return $refHost ? mb_substr($refHost, 0, 40) : 'direct';
+    }
+
+    public static function device(string $ua): string
+    {
+        if (preg_match('/iPad|Tablet|PlayBook|Silk|(Android(?!.*Mobile))/i', $ua)) return 'tablet';
+        return preg_match('/Mobi|iPhone|iPod|Android|Windows Phone/i', $ua) ? 'mobile' : 'desktop';
+    }
+
+    private static function os(string $ua): ?string
+    {
+        foreach (['iOS' => '/iPhone|iPad|iPod/', 'Android' => '/Android/', 'Windows' => '/Windows/', 'macOS' => '/Mac OS X|Macintosh/', 'Linux' => '/Linux/'] as $n => $re) {
+            if (preg_match($re, $ua)) return $n;
+        }
+        return null;
+    }
+
+    private static function browser(string $ua): ?string
+    {
+        foreach (['Instagram' => '/Instagram/', 'Facebook' => '/FBAN|FBAV/', 'TikTok' => '/TikTok|musical_ly/', 'Edge' => '/Edg\//', 'Samsung' => '/SamsungBrowser/',
+            'Chrome' => '/Chrome|CriOS/', 'Firefox' => '/Firefox|FxiOS/', 'Safari' => '/Safari/'] as $n => $re) {
+            if (preg_match($re, $ua)) return $n;
+        }
+        return null;
+    }
+}

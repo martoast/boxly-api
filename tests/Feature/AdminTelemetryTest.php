@@ -21,7 +21,7 @@ class AdminTelemetryTest extends LiveShoppingTestCase
             $t->decimal('box_price', 10, 2)->nullable(); $t->timestamp('paid_at')->nullable(); $t->timestamps();
         });
         foreach (['2026_07_22_000000_create_order_status_events_table', '2026_10_07_000000_create_label_scans_table', '2026_10_09_000000_add_warehouse_locations', '2026_11_25_000000_add_customer_match_to_label_scans',
-            '2026_11_25_010000_add_cleared_at_to_label_scans', '2026_12_09_000000_label_match_confidence', '2026_12_13_000000_add_timing_to_label_scans'] as $m) {
+            '2026_11_25_010000_add_cleared_at_to_label_scans', '2026_12_09_000000_label_match_confidence', '2026_12_13_000000_add_timing_to_label_scans', '2026_12_19_000000_create_site_visits_table'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/$m.php", '--force' => true]);
         }
         $this->travelTo('2026-12-19 12:00:00');
@@ -79,5 +79,30 @@ class AdminTelemetryTest extends LiveShoppingTestCase
         $this->assertSame([1, 1, 1, 2], [$week['tijuana'], $week['san_diego'], $week['auto'], $week['total']]);
 
         $this->actingAs(User::factory()->createQuietly(['role' => 'customer']))->getJson('/admin/telemetry')->assertForbidden();
+    }
+
+    public function test_visitors_from_the_sites_page_views(): void
+    {
+        $iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 350.0';
+        $mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+        $hit = fn (array $b) => $this->postJson('/track/visit', $b + ['session_id' => 's-' . $b['visitor_id'], 'country' => 'mx'])->assertNoContent();
+        // an Instagram ad visitor on an iPhone, who then signs up
+        $hit(['visitor_id' => 'v1', 'path' => '/?utm_source=ig&fbclid=x', 'is_landing' => true, 'utm_source' => 'ig', 'click' => 'fbclid', 'referrer' => 'https://l.instagram.com/', 'ua' => $iphone]);
+        $this->travel(10)->minutes();
+        $ana = User::factory()->createQuietly(['role' => 'customer']);
+        $hit(['visitor_id' => 'v1', 'path' => '/app', 'referrer' => 'https://boxly.mx/', 'ua' => $iphone, 'user_id' => $ana->id]);
+        // a Google visitor on a Mac, and a bot
+        $hit(['visitor_id' => 'v2', 'path' => '/precios', 'is_landing' => true, 'referrer' => 'https://www.google.com.mx/', 'ua' => $mac]);
+        $hit(['visitor_id' => 'v3', 'path' => '/', 'is_landing' => true, 'ua' => 'Mozilla/5.0 (compatible; Googlebot/2.1)']);
+        // staff browsing is left out
+        $admin = User::factory()->createQuietly(['role' => 'admin']);
+        $hit(['visitor_id' => 'v4', 'path' => '/', 'is_landing' => true, 'ua' => $mac, 'user_id' => $admin->id]);
+
+        $this->assertSame(4, \App\Models\SiteVisit::count(), 'the bot is not stored');
+        $this->assertSame(['instagram', 'mobile', 'iOS', 'Instagram', 'MX', '/'], array_values(\App\Models\SiteVisit::first()->only(['source', 'device', 'os', 'browser', 'country', 'path'])));
+        $v = $this->actingAs($admin)->getJson('/admin/telemetry')->assertOk()->json('data.visitors');
+        $this->assertSame([2, 3], [$v['visitors'], $v['views']]);
+        $this->assertSame(['instagram' => [1, 1], 'google' => [1, 0]], collect($v['sources'])->mapWithKeys(fn ($s) => [$s['source'] => [$s['visitors'], $s['signups']]])->all());
+        $this->assertSame(['mobile' => 1, 'desktop' => 1], $v['devices']);
     }
 }

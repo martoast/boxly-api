@@ -103,6 +103,9 @@ Route::prefix('shipment-tracking')->group(function () {
 
 Route::post('/funnel-capture', [FunnelCaptureController::class, 'store']);
 
+// Page views on boxly.mx, sent by the site's server route (it adds the country) — the Telemetry page's Visitors
+Route::post('/track/visit', [\App\Http\Controllers\SiteVisitController::class, 'store'])->middleware('throttle:1200,1,track-visit');
+
 // Campaign Tracking (public)
 Route::get('/campaign/pixel/{token}', [CampaignTrackingController::class, 'pixel']);
 Route::get('/campaign/click/{token}', [CampaignTrackingController::class, 'click']);

@@ -17,6 +17,7 @@ class AdminTelemetryController extends Controller
                 'order_flow' => Telemetry::orderFlow($months),
                 'repeat' => Telemetry::repeat($months),
                 'warehouse' => Telemetry::warehouse(12),
+                'visitors' => Telemetry::visitors(30),
                 'generated_at' => now()->toIso8601String(),
             ];
         });
