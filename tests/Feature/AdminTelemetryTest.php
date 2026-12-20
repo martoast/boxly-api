@@ -156,7 +156,7 @@ class AdminTelemetryTest extends LiveShoppingTestCase
                 ['channel' => 'whatsapp', 'phone_e164' => '+526649998877', 'ad_id' => '1202', 'first_message_at' => '2026-12-11T19:00:00Z'],
                 ['channel' => 'whatsapp', 'phone_e164' => '+526640000000', 'ad_id' => '1202', 'first_message_at' => '2026-12-11T20:00:00Z'], // not a Boxly account
                 ['channel' => 'messenger', 'ad_id' => '1202', 'first_message_at' => '2026-12-11T20:00:00Z'], // nothing to match on: not kept
-                ['channel' => 'messenger', 'ad_id' => '1202', 'contact_id' => 'c-77', 'contact_name' => 'Carolina Ibarra Soto', 'first_message_at' => '2026-12-11T21:00:00Z'], // by name
+                ['channel' => 'messenger', 'ad_id' => '1202', 'contact_id' => 77, 'contact_name' => 'Carolina Ibarra Soto', 'first_message_at' => '2026-12-11T21:00:00Z'], // by name
             ]];
         $this->actingAs($admin)->postJson('/admin/meta/ingest', $body)->assertOk()->assertJsonPath('referrals', 4);
         $this->actingAs($admin)->postJson('/admin/meta/ingest', $body)->assertOk(); // the same rows again change nothing

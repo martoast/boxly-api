@@ -41,7 +41,7 @@ class AdminMetaAdsController extends Controller
             $phone = $phone ? '+' . preg_replace('/\D/', '', $phone) : null;
             $email = ($e = $cut($r['email'] ?? null, 255)) ? mb_strtolower($e) : null;
             $name = $cut($r['contact_name'] ?? null, 255);
-            $contact = $cut($r['contact_id'] ?? null, 100);
+            $contact = $cut(is_scalar($r['contact_id'] ?? null) ? (string) $r['contact_id'] : null, 100); // Suite's ids are numbers
             $key = $phone ?? $email ?? ($contact && $name ? 'suite:' . $contact : null);
             if (! $key) continue;
             $referrals[] = [
