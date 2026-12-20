@@ -18,7 +18,7 @@ class SiteEventController extends Controller
         'signup_google',    // "Continuar con Google" pressed
         'pay_clicked',      // a payment link opened (Stripe invoice / checkout)
         'whatsapp_clicked', // a WhatsApp link opened
-        'estimate_made',    // the box estimator answered
+        'estimate_made',    // the box estimator answered: props.text (what they wrote), items, box, boxes, pct, kg, source — or props.error
         'js_error',         // an error in the page (props.message, props.source)
         'page_perf',        // how long the first page took to load (props.load_ms, props.ttfb_ms)
     ];

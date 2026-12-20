@@ -26,6 +26,7 @@ class AdminTelemetryController extends Controller
                 'inactivity' => Telemetry::inactivity(),
                 'errors' => Telemetry::errors(14),
                 'meta_ads' => Telemetry::metaAds(90),
+                'estimator' => Telemetry::estimator(30),
                 'generated_at' => now()->toIso8601String(),
             ];
         });

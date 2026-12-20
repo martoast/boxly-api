@@ -166,4 +166,23 @@ class AdminTelemetryTest extends LiveShoppingTestCase
             [$a['ad_name'], $a['spend'], $a['impressions'], $a['clicks'], $a['conversations'], $a['leads'], $a['accounts'], $a['signups'], $a['paid_box']]);
         $this->actingAs(User::factory()->createQuietly(['role' => 'customer']))->postJson('/admin/meta/ingest', $body)->assertForbidden();
     }
+
+    public function test_estimator_answers_and_what_followed(): void
+    {
+        $iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Safari/604.1';
+        $est = fn (array $props, string $v = 'v1') => $this->postJson('/track/event', ['name' => 'estimate_made', 'visitor_id' => $v, 'path' => '/caja', 'ua' => $iphone, 'props' => $props])->assertNoContent();
+        $est(['text' => '10 playeras y 3 sudaderas', 'items' => ['10× Playeras', '3× Sudaderas'], 'box' => 'M', 'boxes' => 1, 'pct' => 62, 'kg' => 4.1, 'source' => 'ai']);
+        $est(['text' => 'asdf', 'error' => 'empty'], 'v2');
+        // v1 signs up afterwards and pays a box
+        $this->travel(1)->hours();
+        $ana = User::factory()->createQuietly(['role' => 'customer']);
+        $this->postJson('/track/visit', ['visitor_id' => 'v1', 'session_id' => 's', 'path' => '/app', 'ua' => $iphone, 'user_id' => $ana->id])->assertNoContent();
+        DB::table('orders')->insert(['user_id' => $ana->id, 'status' => 'paid', 'order_type' => 'shipping', 'box_price' => 2400, 'paid_at' => now()->addHour(), 'created_at' => now(), 'updated_at' => now()]);
+        $this->travel(2)->hours();
+
+        $e = $this->actingAs(User::factory()->createQuietly(['role' => 'admin']))->getJson('/admin/telemetry')->assertOk()->json('data.estimator');
+        $this->assertSame([2, 2, 1, ['M' => 1], 1, 1], [$e['uses'], $e['people'], $e['failed'], $e['boxes'], $e['signed_up_after'], $e['paid_box_after']]);
+        $this->assertSame(['empty', 'asdf'], [$e['recent'][0]['error'], $e['recent'][0]['text']]);
+        $this->assertSame(['10 playeras y 3 sudaderas', ['10× Playeras', '3× Sudaderas'], 'M', 'ai'], [$e['recent'][1]['text'], $e['recent'][1]['items'], $e['recent'][1]['box'], $e['recent'][1]['source']]);
+    }
 }

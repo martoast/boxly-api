@@ -392,4 +392,47 @@ class Telemetry
 
         return ['days' => $days, 'ads' => $ads, 'referrals_since' => \Illuminate\Support\Facades\DB::table('meta_ad_referrals')->min('first_message_at')];
     }
+
+    /**
+     * THE BOX ESTIMATOR (Alex 2026-12-19: "see what they use it for and what it responds, to see if it is doing its job right"):
+     * each estimate_made event carries what the person wrote, the items the estimator understood, the box it recommended and
+     * whether it failed. Here: uses, failures, the boxes recommended, whether estimator users signed up / paid a box afterwards,
+     * and the last answers to read one by one.
+     */
+    public static function estimator(int $days = 30): array
+    {
+        $since = now()->subDays($days);
+        $staff = self::staffVisitors();
+        $ev = SiteEvent::where('name', 'estimate_made')->where('created_at', '>=', $since)->orderByDesc('id')->get()
+            ->reject(fn ($e) => isset($staff[$e->visitor_id]));
+        $ok = $ev->filter(fn ($e) => empty($e->props['error']));
+        // did they sign up / pay after their first estimate? the account their visits carried
+        $first = $ev->groupBy('visitor_id')->map(fn ($g) => $g->min('created_at'));
+        $userOf = SiteVisit::whereIn('visitor_id', $first->keys())->whereNotNull('user_id')->pluck('user_id', 'visitor_id');
+        $users = User::whereIn('id', $userOf->values())->where('role', User::ROLE_CUSTOMER)->get(['id', 'created_at'])->keyBy('id');
+        $boxes = self::paidBoxes();
+        $signedUp = 0; $paid = 0;
+        foreach ($first as $vid => $at) {
+            $u = $users[$userOf[$vid] ?? 0] ?? null;
+            if (! $u) continue;
+            if ($u->created_at->gte($at)) $signedUp++;
+            if (collect($boxes[$u->id] ?? [])->contains(fn ($t) => $t->gte($at))) $paid++;
+        }
+
+        return [
+            'days' => $days,
+            'uses' => $ev->count(),
+            'people' => $first->count(),
+            'failed' => $ev->count() - $ok->count(),
+            'boxes' => $ok->countBy(fn ($e) => ($e->props['boxes'] ?? 1) > 1 ? ($e->props['boxes'] . '× ' . ($e->props['box'] ?? '?')) : ($e->props['box'] ?? '?'))->sortDesc()->all(),
+            'signed_up_after' => $signedUp,
+            'paid_box_after' => $paid,
+            'recent' => $ev->take(40)->map(fn ($e) => [
+                'at' => $e->created_at->toIso8601String(), 'path' => $e->path, 'device' => $e->device,
+                'text' => $e->props['text'] ?? null, 'items' => $e->props['items'] ?? [], 'box' => $e->props['box'] ?? null,
+                'boxes' => $e->props['boxes'] ?? null, 'pct' => $e->props['pct'] ?? null, 'kg' => $e->props['kg'] ?? null,
+                'source' => $e->props['source'] ?? null, 'error' => $e->props['error'] ?? null,
+            ])->values()->all(),
+        ];
+    }
 }
