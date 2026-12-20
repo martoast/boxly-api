@@ -374,6 +374,11 @@ class Telemetry
             $a ??= ['ad_id' => $r->ad_id, 'ad_name' => $r->ad_name, 'campaign_name' => $r->campaign_name, 'spend' => 0.0, 'impressions' => 0, 'clicks' => 0, 'conversations' => 0, 'leads' => 0, 'accounts' => 0, 'signups' => 0, 'paid_box' => 0];
             $a['leads']++;
             $u = ($r->phone_e164 ? $byPhone[$r->phone_e164] ?? null : null) ?? ($r->email ? $byEmail[$r->email] ?? null : null);
+            // Messenger: the profile name, only when exactly one customer is a sure match (the label scanner's rule)
+            if (! $u && ! $r->phone_e164 && ! $r->email && ! empty($r->contact_name)) {
+                $m = \App\Services\CustomerNameMatch::labelMatch($r->contact_name);
+                if ($m['status'] === 'matched' && $m['user_id']) $u = User::where('role', User::ROLE_CUSTOMER)->find($m['user_id'], ['id', 'created_at']);
+            }
             if ($u) {
                 $at = Carbon::parse($r->first_message_at);
                 $a['accounts']++;

@@ -22,7 +22,7 @@ class AdminTelemetryTest extends LiveShoppingTestCase
             $t->decimal('box_price', 10, 2)->nullable(); $t->timestamp('paid_at')->nullable(); $t->timestamps();
         });
         foreach (['2026_07_22_000000_create_order_status_events_table', '2026_10_07_000000_create_label_scans_table', '2026_10_09_000000_add_warehouse_locations', '2026_11_25_000000_add_customer_match_to_label_scans',
-            '2026_11_25_010000_add_cleared_at_to_label_scans', '2026_12_09_000000_label_match_confidence', '2026_12_13_000000_add_timing_to_label_scans', '2026_12_19_000000_create_site_visits_table', '2026_12_19_010000_create_site_events_and_first_touch', '2026_12_20_000000_create_meta_ads_tables'] as $m) {
+            '2026_11_25_010000_add_cleared_at_to_label_scans', '2026_12_09_000000_label_match_confidence', '2026_12_13_000000_add_timing_to_label_scans', '2026_12_19_000000_create_site_visits_table', '2026_12_19_010000_create_site_events_and_first_touch', '2026_12_20_000000_create_meta_ads_tables', '2026_12_20_010000_add_contact_name_to_meta_ad_referrals'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/$m.php", '--force' => true]);
         }
         $this->travelTo('2026-12-19 12:00:00');
@@ -146,6 +146,7 @@ class AdminTelemetryTest extends LiveShoppingTestCase
         $admin = User::factory()->createQuietly(['role' => 'admin']);
         $ana = User::factory()->createQuietly(['role' => 'customer', 'phone' => '+526641112233', 'created_at' => '2026-12-12 10:00:00']); // wrote, then signed up, then paid
         $beto = User::factory()->createQuietly(['role' => 'customer', 'phone' => '+526649998877', 'created_at' => '2026-01-01']);       // an old customer who wrote
+        $caro = User::factory()->createQuietly(['role' => 'customer', 'name' => 'Carolina Ibarra Soto', 'phone' => '+526645550000', 'created_at' => '2026-12-13']); // wrote on Messenger, then signed up
         DB::table('orders')->insert(['user_id' => $ana->id, 'status' => 'paid', 'order_type' => 'shipping', 'box_price' => 2400, 'paid_at' => '2026-12-15', 'created_at' => now(), 'updated_at' => now()]);
         $ad = ['ad_id' => '1202', 'ad_name' => 'Cajas Ad', 'adset_name' => 'Set', 'campaign_name' => 'Cajas Campaign'];
         $body = ['insights' => [$ad + ['date' => '2026-12-10', 'spend_mxn' => 150.5, 'impressions' => 5000, 'clicks' => 300, 'conversations_started' => 40],
@@ -155,12 +156,13 @@ class AdminTelemetryTest extends LiveShoppingTestCase
                 ['channel' => 'whatsapp', 'phone_e164' => '+526649998877', 'ad_id' => '1202', 'first_message_at' => '2026-12-11T19:00:00Z'],
                 ['channel' => 'whatsapp', 'phone_e164' => '+526640000000', 'ad_id' => '1202', 'first_message_at' => '2026-12-11T20:00:00Z'], // not a Boxly account
                 ['channel' => 'messenger', 'ad_id' => '1202', 'first_message_at' => '2026-12-11T20:00:00Z'], // nothing to match on: not kept
+                ['channel' => 'messenger', 'ad_id' => '1202', 'contact_id' => 'c-77', 'contact_name' => 'Carolina Ibarra Soto', 'first_message_at' => '2026-12-11T21:00:00Z'], // by name
             ]];
-        $this->actingAs($admin)->postJson('/admin/meta/ingest', $body)->assertOk()->assertJsonPath('referrals', 3);
+        $this->actingAs($admin)->postJson('/admin/meta/ingest', $body)->assertOk()->assertJsonPath('referrals', 4);
         $this->actingAs($admin)->postJson('/admin/meta/ingest', $body)->assertOk(); // the same rows again change nothing
-        $this->assertSame([2, 3], [DB::table('meta_ad_insights')->count(), DB::table('meta_ad_referrals')->count()]);
+        $this->assertSame([2, 4], [DB::table('meta_ad_insights')->count(), DB::table('meta_ad_referrals')->count()]);
         $a = $this->actingAs($admin)->getJson('/admin/telemetry')->assertOk()->json('data.meta_ads.ads.0');
-        $this->assertEquals(['Cajas Ad', 250.5, 9000, 500, 70, 3, 2, 1, 1],
+        $this->assertEquals(['Cajas Ad', 250.5, 9000, 500, 70, 4, 3, 2, 1],
             [$a['ad_name'], $a['spend'], $a['impressions'], $a['clicks'], $a['conversations'], $a['leads'], $a['accounts'], $a['signups'], $a['paid_box']]);
         $this->actingAs(User::factory()->createQuietly(['role' => 'customer']))->postJson('/admin/meta/ingest', $body)->assertForbidden();
     }

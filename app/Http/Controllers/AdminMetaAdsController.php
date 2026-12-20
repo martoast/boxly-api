@@ -8,8 +8,8 @@ use Illuminate\Support\Facades\DB;
 
 /**
  * POST /admin/meta/ingest — Suite's Meta feeds, relayed by omarchy's boxly-meta-sync (hourly): per-ad daily insights and the
- * people who wrote from an ad. Upserts, so the same rows sent again change nothing. A referral without a phone or an email
- * (Messenger) can never be matched to an account and is not kept.
+ * people who wrote from an ad. Upserts, so the same rows sent again change nothing. A Messenger referral has no phone or email:
+ * it is kept by Suite's contact id with the profile name (Alex 2026-12-19: "match it with the name"); with neither, it is not kept.
  */
 class AdminMetaAdsController extends Controller
 {
@@ -40,16 +40,19 @@ class AdminMetaAdsController extends Controller
             $phone = $cut($r['phone_e164'] ?? null, 20);
             $phone = $phone ? '+' . preg_replace('/\D/', '', $phone) : null;
             $email = ($e = $cut($r['email'] ?? null, 255)) ? mb_strtolower($e) : null;
-            if (! $phone && ! $email) continue;
+            $name = $cut($r['contact_name'] ?? null, 255);
+            $contact = $cut($r['contact_id'] ?? null, 100);
+            $key = $phone ?? $email ?? ($contact && $name ? 'suite:' . $contact : null);
+            if (! $key) continue;
             $referrals[] = [
-                'channel' => $r['channel'], 'contact_key' => $phone ?? $email, 'phone_e164' => $phone, 'email' => $email, 'ad_id' => $r['ad_id'],
+                'channel' => $r['channel'], 'contact_key' => $key, 'phone_e164' => $phone, 'email' => $email, 'contact_name' => $name, 'ad_id' => $r['ad_id'],
                 'ad_name' => $cut($r['ad_name'] ?? null, 255), 'campaign_name' => $cut($r['campaign_name'] ?? null, 255), 'headline' => $cut($r['headline'] ?? null, 255),
                 'first_message_at' => Carbon::parse($r['first_message_at'])->utc(), 'created_at' => $now, 'updated_at' => $now,
             ];
         }
         if ($referrals) {
             // the FIRST message from that ad stays the first
-            DB::table('meta_ad_referrals')->upsert($referrals, ['channel', 'contact_key', 'ad_id'], ['ad_name', 'campaign_name', 'headline', 'updated_at']);
+            DB::table('meta_ad_referrals')->upsert($referrals, ['channel', 'contact_key', 'ad_id'], ['ad_name', 'campaign_name', 'headline', 'contact_name', 'updated_at']);
         }
 
         return response()->json(['success' => true, 'insights' => count($insights), 'referrals' => count($referrals)]);
