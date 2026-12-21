@@ -369,11 +369,15 @@ class Telemetry
         $byPhone = User::where('role', User::ROLE_CUSTOMER)->whereIn('phone', $refs->pluck('phone_e164')->filter()->unique())->get(['id', 'phone', 'created_at'])->keyBy('phone');
         $byEmail = User::where('role', User::ROLE_CUSTOMER)->whereIn('email', $refs->pluck('email')->filter()->unique())->get(['id', 'email', 'created_at'])->keyBy(fn ($u) => mb_strtolower($u->email));
         $boxes = self::paidBoxes();
+        // the account that a bot link's visits carried (sc = Suite contact id): ties a lead to its account when the phone differs
+        $bySc = SiteVisit::whereIn('suite_contact', $refs->pluck('suite_contact_id')->filter()->unique())->whereNotNull('user_id')->pluck('user_id', 'suite_contact');
+        $scUsers = User::where('role', User::ROLE_CUSTOMER)->whereIn('id', $bySc->values())->get(['id', 'created_at'])->keyBy('id');
         foreach ($refs as $r) {
             $a = &$ads[$r->ad_id];
             $a ??= ['ad_id' => $r->ad_id, 'ad_name' => $r->ad_name, 'campaign_name' => $r->campaign_name, 'spend' => 0.0, 'impressions' => 0, 'clicks' => 0, 'conversations' => 0, 'leads' => 0, 'accounts' => 0, 'signups' => 0, 'paid_box' => 0];
             $a['leads']++;
-            $u = ($r->phone_e164 ? $byPhone[$r->phone_e164] ?? null : null) ?? ($r->email ? $byEmail[$r->email] ?? null : null);
+            $u = ($r->phone_e164 ? $byPhone[$r->phone_e164] ?? null : null) ?? ($r->email ? $byEmail[$r->email] ?? null : null)
+                ?? (! empty($r->suite_contact_id) && isset($bySc[$r->suite_contact_id]) ? $scUsers[$bySc[$r->suite_contact_id]] ?? null : null);
             // Messenger: the profile name, only when exactly one customer is a sure match (the label scanner's rule)
             if (! $u && ! $r->phone_e164 && ! $r->email && ! empty($r->contact_name)) {
                 $m = \App\Services\CustomerNameMatch::labelMatch($r->contact_name);

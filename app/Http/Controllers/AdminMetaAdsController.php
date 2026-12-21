@@ -45,14 +45,14 @@ class AdminMetaAdsController extends Controller
             $key = $phone ?? $email ?? ($contact && $name ? 'suite:' . $contact : null);
             if (! $key) continue;
             $referrals[] = [
-                'channel' => $r['channel'], 'contact_key' => $key, 'phone_e164' => $phone, 'email' => $email, 'contact_name' => $name, 'ad_id' => $r['ad_id'],
+                'channel' => $r['channel'], 'contact_key' => $key, 'phone_e164' => $phone, 'email' => $email, 'contact_name' => $name, 'suite_contact_id' => $contact, 'ad_id' => $r['ad_id'],
                 'ad_name' => $cut($r['ad_name'] ?? null, 255), 'campaign_name' => $cut($r['campaign_name'] ?? null, 255), 'headline' => $cut($r['headline'] ?? null, 255),
                 'first_message_at' => Carbon::parse($r['first_message_at'])->utc(), 'created_at' => $now, 'updated_at' => $now,
             ];
         }
         if ($referrals) {
             // the FIRST message from that ad stays the first
-            DB::table('meta_ad_referrals')->upsert($referrals, ['channel', 'contact_key', 'ad_id'], ['ad_name', 'campaign_name', 'headline', 'contact_name', 'updated_at']);
+            DB::table('meta_ad_referrals')->upsert($referrals, ['channel', 'contact_key', 'ad_id'], ['ad_name', 'campaign_name', 'headline', 'contact_name', 'suite_contact_id', 'updated_at']);
         }
 
         return response()->json(['success' => true, 'insights' => count($insights), 'referrals' => count($referrals)]);
