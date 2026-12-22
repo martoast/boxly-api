@@ -74,3 +74,7 @@ Schedule::command('boxly:assistant-health')->everySixHours()->withoutOverlapping
 // longer runs it beside schedule:run — two runners could start one draft twice), and withoutOverlapping keeps a slow minute
 // from starting it again. Its "[campaigns-scheduled] started …" lines still reach the app log.
 Schedule::call($inProcess('boxly:campaigns-scheduled'))->name('boxly:campaigns-scheduled')->everyMinute()->withoutOverlapping();
+
+// The admin Telemetry page's figures, rebuilt every 10 minutes so the page reads them at once (Alex 2026-12-22: "takes forever to
+// load"; a build takes ~8 s)
+Schedule::call(fn () => \App\Http\Controllers\AdminTelemetryController::refresh())->name('boxly:telemetry-cache')->everyTenMinutes()->withoutOverlapping();
