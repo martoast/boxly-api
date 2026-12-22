@@ -309,9 +309,35 @@ class Telemetry
             ->groupBy(fn ($e) => (string) ($e->props['door'] ?? '?'))
             ->map(fn ($g) => ['uses' => $g->count(), 'people' => $g->pluck('visitor_id')->unique()->count()])->sortByDesc('uses')->all();
 
+        // the tutorial videos: opened (people, opens, by page) and how long they stayed open (median seconds, closed ones)
+        $opened = SiteEvent::where('name', 'tutorial_opened')->where('created_at', '>=', $since)->get(['visitor_id', 'path']);
+        $secs = SiteEvent::where('name', 'tutorial_closed')->where('created_at', '>=', $since)->get(['props'])->map(fn ($e) => $e->props['seconds'] ?? null)->filter(fn ($v) => is_numeric($v))->values()->all();
+        $tutorial = ['uses' => $opened->count(), 'people' => $opened->pluck('visitor_id')->unique()->count(),
+            'median_seconds' => self::median($secs), 'watched_30s' => count(array_filter($secs, fn ($v) => $v >= 30)), 'closed' => count($secs),
+            'pages' => $opened->countBy('path')->sortDesc()->all()];
+
+        // WHERE PEOPLE GO FROM THE HOME (Alex 2026-12-22: "how people navigate from here … or if they get stuck"): for each home view
+        // in a session, the next page of that session — or nothing (the session ended on the home)
+        $next = []; $ended = 0; $homeViews = 0;
+        SiteVisit::where('created_at', '>=', $since)->whereNotNull('user_id')->orderBy('id')->get(['session_id', 'path'])->groupBy('session_id')
+            ->each(function ($views) use (&$next, &$ended, &$homeViews) {
+                $paths = $views->pluck('path')->values();
+                foreach ($paths as $i => $p) {
+                    if (! in_array($p, ['/app', '/app/'], true)) continue;
+                    $homeViews++;
+                    $to = $paths[$i + 1] ?? null;
+                    if ($to === null) { $ended++; continue; }
+                    $key = preg_replace('#/\d+$#', '/{id}', $to);
+                    $next[$key] = ($next[$key] ?? 0) + 1;
+                }
+            });
+        arsort($next);
+
         return [
             'days' => $days,
             'home' => $home,
+            'from_home' => ['home_views' => $homeViews, 'ended_on_home' => $ended, 'next' => array_slice($next, 0, 10, true)],
+            'tutorial' => $tutorial,
             'estimator' => $ev('estimate_made'),
             'whatsapp' => $ev('whatsapp_clicked'),
             'ai_search' => ['uses' => (clone $chats)->count(), 'people' => (clone $chats)->distinct()->pluck('user_id')->count()],
