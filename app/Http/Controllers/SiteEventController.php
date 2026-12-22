@@ -21,6 +21,7 @@ class SiteEventController extends Controller
         'estimate_made',    // the box estimator answered: props.text (what they wrote), items, box, boxes, pct, kg, source — or props.error
         'js_error',         // an error in the page (props.message, props.source)
         'page_perf',        // how long the first page took to load (props.load_ms, props.ttfb_ms)
+        'home_click',       // a door on the signed-in home (props.door: create | ai_search | personal_shopping | orders | address_copy | casillero | pricing)
     ];
 
     public function store(Request $request)

@@ -122,13 +122,15 @@ class AdminTelemetryTest extends LiveShoppingTestCase
         $event(['name' => 'js_error', 'path' => '/app', 'props' => ['message' => 'x is undefined', 'Bad Key' => 1]]);
         $event(['name' => 'page_perf', 'path' => '/', 'props' => ['load_ms' => 2400, 'ttfb_ms' => 300]]);
         $event(['name' => 'pay_clicked', 'path' => '/app/orders/1']);
+        $event(['name' => 'home_click', 'path' => '/app', 'props' => ['door' => 'ai_search']]);
+        $event(['name' => 'home_click', 'path' => '/app', 'props' => ['door' => 'ai_search']]);
         $ana = User::factory()->createQuietly(['role' => 'customer']);
         $view(['visitor_id' => 'v1', 'path' => '/app', 'user_id' => $ana->id]);
         $this->assertSame(['tiktok', 'dic-promo', '/'], array_values($ana->fresh()->only(['first_source', 'first_campaign', 'first_landing'])));
         // never overwritten by a later browser
         $view(['visitor_id' => 'v9', 'path' => '/precios', 'is_landing' => true, 'referrer' => 'https://www.google.com/', 'user_id' => $ana->id]);
         $this->assertSame('tiktok', $ana->fresh()->first_source);
-        $this->assertSame(6, \App\Models\SiteEvent::count(), 'the unknown name is not stored');
+        $this->assertSame(8, \App\Models\SiteEvent::count(), 'the unknown name is not stored');
         $this->assertSame(['message' => 'x is undefined'], \App\Models\SiteEvent::where('name', 'js_error')->first()->props);
 
         $d = $this->actingAs(User::factory()->createQuietly(['role' => 'admin']))->getJson('/admin/telemetry')->assertOk()->json('data');
@@ -137,6 +139,7 @@ class AdminTelemetryTest extends LiveShoppingTestCase
         $this->assertSame([2, 1, 1, 1, 1, ['email' => 1]], [$f['visitors'], $f['saw_register'], $f['started'], $f['submitted'], $f['failed'], $f['failed_fields']]);
         $this->assertSame([1, 1], [$d['engagement']['active_7d'], $d['engagement']['active_30d']]);
         $this->assertSame(1, $d['checkout']['pay_clickers']);
+        $this->assertSame(['ai_search' => ['uses' => 2, 'people' => 1]], $d['features']['home']);
         $this->assertSame(1, $d['errors']['errors']);
         $this->assertEquals(2400, $d['errors']['perf']['mobile']['median_load_ms']);
     }

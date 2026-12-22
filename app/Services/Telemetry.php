@@ -304,8 +304,14 @@ class Telemetry
             'people' => SiteEvent::where('name', $n)->where('created_at', '>=', $since)->distinct()->pluck('visitor_id')->count()];
         $chats = Conversation::withTrashed()->where('created_at', '>=', $since)->whereHas('user', fn ($u) => $u->where('role', User::ROLE_CUSTOMER)->where('email', 'not like', '%boxlylab%'));
 
+        // the signed-in home's doors (Alex 2026-12-22): clicks and people per door
+        $home = SiteEvent::where('name', 'home_click')->where('created_at', '>=', $since)->get(['visitor_id', 'props'])
+            ->groupBy(fn ($e) => (string) ($e->props['door'] ?? '?'))
+            ->map(fn ($g) => ['uses' => $g->count(), 'people' => $g->pluck('visitor_id')->unique()->count()])->sortByDesc('uses')->all();
+
         return [
             'days' => $days,
+            'home' => $home,
             'estimator' => $ev('estimate_made'),
             'whatsapp' => $ev('whatsapp_clicked'),
             'ai_search' => ['uses' => (clone $chats)->count(), 'people' => (clone $chats)->distinct()->pluck('user_id')->count()],
