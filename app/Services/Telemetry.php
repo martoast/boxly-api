@@ -36,14 +36,24 @@ class Telemetry
     }
 
     /** customer id → paid box times (shipping orders), oldest first; lab/staff accounts left out */
+    private static ?array $paidBoxesMemo = null;
+
+    /** Start a new build: the paid orders are read again (a long-lived worker or a test must never reuse an old read). */
+    public static function fresh(): void
+    {
+        self::$paidBoxesMemo = null;
+    }
+
     private static function paidBoxes(): array
     {
+        // every section asks for it: read the paid orders ONCE per request
+        if (self::$paidBoxesMemo !== null) return self::$paidBoxesMemo;
         $out = [];
         Order::whereNotNull('paid_at')->where(fn ($w) => $w->where('order_type', 'shipping')->orWhereNull('order_type'))
             ->whereHas('user', fn ($u) => $u->where('role', User::ROLE_CUSTOMER))
             ->orderBy('paid_at')->get(['user_id', 'paid_at'])
             ->each(function ($o) use (&$out) { $out[$o->user_id][] = Carbon::parse($o->paid_at); });
-        return $out;
+        return self::$paidBoxesMemo = $out;
     }
 
     private static function median(array $v): ?float
