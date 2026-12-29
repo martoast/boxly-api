@@ -27,12 +27,13 @@ class MailboxCheckTest extends LiveShoppingTestCase
         parent::setUp();
         foreach (['2026_04_29_000007_add_team_to_users.php', '2026_04_30_000000_create_personal_access_tokens_table.php', '2026_10_07_000000_create_label_scans_table.php',
             '2026_10_09_000000_add_warehouse_locations.php', '2026_12_28_000000_create_mailbox_notices_table.php', '2026_12_28_010000_create_mailbox_pickups_table.php',
-            '2026_12_28_020000_create_mailbox_resolutions_table.php'] as $m) {
+            '2026_12_28_020000_create_mailbox_resolutions_table.php', '2026_12_29_000000_create_mailbox_alerts_table.php'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/{$m}", '--force' => true]);
         }
         if (DB::getDriverName() === 'sqlite') DB::statement('PRAGMA ignore_check_constraints = ON'); // the test schema's role column predates 'employee'
         $this->admin = User::factory()->createQuietly(['role' => 'admin', 'name' => 'Admin']);
         Carbon::setTestNow('2027-03-31 20:00:00');
+        config(['mailbox.start_at' => null]); // the whole history
     }
 
     protected function tearDown(): void
@@ -600,6 +601,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
 
     public function test_a_neighbours_blank_is_not_taken_and_a_slow_copy_is_still_the_same_package(): void
     {
+        Carbon::setTestNow('2027-03-31 19:51:45'); // as it happens
         $this->ingest([['message_id' => 'A', 'received_at' => '2027-03-31T19:50:02Z']]);
         $this->web([['w2', $this->ups(2), 'Mar 31, 2027 12:50:52 PM']])->assertJson(['created' => 1]); // w1 was not read yet
         $this->web([['w1', $this->ups(1), 'Mar 31, 2027 12:50:00 PM'], ['w2', $this->ups(2), 'Mar 31, 2027 12:50:52 PM']])->assertJson(['created' => 0, 'filled' => 1]);
@@ -618,5 +620,22 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $this->upload($t)->assertJson(['created' => 0]);
         $this->assertCount(2, $this->said());
         $this->actingAs($this->employee('san_diego'))->postJson('/admin/mailbox-check/notices/ingest-web', ['messages' => []])->assertStatus(403);
+    }
+
+    public function test_a_clean_start_hides_older_pickups_and_keeps_what_is_still_waiting(): void
+    {
+        $this->notice('2027-03-28 10:00:00', $this->ups(1));
+        $this->notice('2027-03-28 11:00:00', $this->ups(2));
+        $s = $this->scan('2027-03-28 20:00:00', $this->ups(1));
+        MailboxPickup::create(['picked_up_at' => '2027-03-28 20:05:00', 'charged_count' => 2, 'source' => 'receipt', 'external_id' => 'r']);
+        $this->notice('2027-03-28 23:00:00', $this->ups(3)); // after that visit, before the start
+        config(['mailbox.start_at' => '2027-03-29T07:00:00Z']);
+        $get = fn (string $path = '') => $this->actingAs($this->admin)->getJson("/admin/mailbox-check{$path}");
+        $r = $get()->assertOk();
+        $this->assertSame([[], 1, 0, 0], [$r->json('chapters'), $r->json('open.counts.announced'), $r->json('unresolved.missing'), $r->json('unresolved.charged_gap')]);
+        $this->assertSame([], $get('/flags')->json('rows'));
+        $get("/s{$s->id}")->assertStatus(404);
+        config(['mailbox.start_at' => null]);
+        $this->assertCount(1, $get()->json('chapters'));
     }
 }

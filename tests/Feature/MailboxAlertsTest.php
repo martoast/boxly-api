@@ -432,4 +432,40 @@ class MailboxAlertsTest extends LiveShoppingTestCase
         LabelScan::where('location', 'tijuana')->where('tracking_number', $this->ups(3))->delete();
         $this->assertSame(['Falta 1 paquete de la recolección del 2 mar'], $this->at('2027-03-03 22:40'));
     }
+
+    // ---- the reader on WhatsApp Web ----------------------------------------------------------------
+
+    public function test_the_reader_that_stops_is_told_once_and_once_more_when_it_reads_again(): void
+    {
+        $blank = fn (string $at) => MailboxNotice::create(['source' => 'whatsapp', 'external_id' => uniqid('', true), 'received_at' => $at]);
+        $blank('2027-03-01 18:00');
+        $this->began();
+        $this->assertSame([], $this->at('2027-03-02 17:00'), 'no reader yet: blank is normal');
+        Carbon::setTestNow('2027-03-02 17:10');
+        \App\Services\MailboxAlerts::readerStarted();
+        $a = $blank('2027-03-02 18:00');
+        $a->update(['text' => 'Your package is ready for pickup']);
+        $b = $blank('2027-03-02 18:20');
+        $this->assertSame([], $this->at('2027-03-02 18:40'));
+        $this->assertSame(['La computadora dejó de leer los avisos del buzón'], $this->at('2027-03-02 18:51'));
+        $c = $blank('2027-03-02 19:00');
+        $this->assertSame([], $this->at('2027-03-02 19:40'), 'the same stop');
+        foreach ([$b, $c] as $n) $n->update(['text' => 'Your package is ready for pickup']);
+        $this->assertSame(['La computadora ya volvió a leer los avisos del buzón'], $this->at('2027-03-02 19:50'));
+        $this->assertSame([], $this->at('2027-03-02 20:00'));
+        $blank('2027-03-02 21:00');
+        $this->assertSame(['La computadora dejó de leer los avisos del buzón'], $this->at('2027-03-02 21:40'), 'another stop');
+    }
+
+    public function test_pickups_before_the_clean_start_tell_nobody(): void
+    {
+        $this->began();
+        config(['mailbox.start_at' => '2027-03-05T08:00:00Z']);
+        $this->notices('2027-03-03 10:00', 12);
+        $this->scans('2027-03-03 20:00', 9);
+        $this->receipt('2027-03-03 20:05', 12);
+        $this->assertSame([], $this->at('2027-03-03 21:00'));
+        config(['mailbox.start_at' => null]);
+        $this->assertCount(1, $this->at('2027-03-03 21:10'));
+    }
 }

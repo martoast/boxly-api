@@ -21,6 +21,8 @@ class MailboxAlerts
     const RECEIPT_DAYS = 7;          // …and how long something may wait for a receipt
     const STUCK = 3600;              // a claim this old was cut off in the middle (a deploy): try again
     const FIRST_RUN = 'first_run';
+    const READER = 'reader_started'; // the first notice the reader on WhatsApp Web sent
+    const READER_WAIT = 1800;        // Suite's blank notice waits this long for its words
 
     public function __construct(private MailboxReconciler $check) {}
 
@@ -35,7 +37,7 @@ class MailboxAlerts
         $began = MailboxAlert::where('event_key', self::FIRST_RUN)->first()?->claimed_at->getTimestamp();
         $first = $began === null;
         // what was over before the alerts began is known already. Receipts of those days may still come in: it is about when things happened
-        $events = [...$this->pickups($now, $began ?? 0), ...$this->silences($now, $began ?? 0)];
+        $events = [...$this->pickups($now, $began ?? 0), ...$this->silences($now, $began ?? 0), ...$this->reader($now)];
         $out = [];
         if ($first && ! $dryRun) {
             DB::transaction(function () use ($events) {
@@ -202,6 +204,38 @@ class MailboxAlerts
         }
 
         return array_values($events);
+    }
+
+    /** The reader works from now on: its silence is worth a mail. Called with every batch, kept once. */
+    public static function readerStarted(): void
+    {
+        MailboxAlert::insertOrIgnore(['event_key' => self::READER, 'kind' => self::READER, 'status' => 'seen', 'attempts' => 0, 'claimed_at' => now(), 'created_at' => now(), 'updated_at' => now()]);
+    }
+
+    /**
+     * THE WHATSAPP WINDOW ON OMARCHY STOPPED READING: Suite's notice arrived without words and half an hour later nothing filled it in, nor
+     * any after the last one that was read. Told once per stop, and once more when it reads again.
+     */
+    private function reader(int $now): array
+    {
+        $started = MailboxAlert::where('event_key', self::READER)->first()?->claimed_at->getTimestamp();
+        if ($started === null) return [];
+        $since = max($started, $this->ts(DB::table('mailbox_notices')->whereNotNull('text')->max('received_at')) ?? 0);
+        $event = fn (string $key, string $subject, array $lines) => ['key' => $key, 'kind' => 'reader', 'refs' => ['since' => $since], 'alert' => ['subject' => $subject, 'counts' => null,
+            'lines' => $lines, 'receipts' => [], 'missing' => [], 'url' => $this->url(), 'button' => 'Abrir el cuadre del buzón']];
+
+        $waiting = DB::table('mailbox_notices')->whereNull('text')->where('received_at', '>', gmdate('Y-m-d H:i:s', $since + 60))->where('received_at', '<=', gmdate('Y-m-d H:i:s', $now - self::READER_WAIT));
+        if ($n = $waiting->count()) {
+            return [$event("reader_silent:{$since}", 'La computadora dejó de leer los avisos del buzón', [
+                ($n === 1 ? 'Llegó 1 aviso' : "Llegaron {$n} avisos") . " sin número de rastreo. El último que se leyó completo es del {$this->when($since)}",
+                'Revisa que la computadora omarchy esté prendida y con internet, y que su ventana de WhatsApp siga vinculada. Mientras tanto solo se comparan los totales.'])];
+        }
+        $last = MailboxAlert::where('kind', 'reader')->where('event_key', 'like', 'reader_silent:%')->orderByDesc('id')->first();
+        if ($last?->status === 'sent' && $since > (int) ($last->refs['since'] ?? 0)) {
+            return [$event("reader_back:{$last->refs['since']}", 'La computadora ya volvió a leer los avisos del buzón', ['Los avisos llegan otra vez con su número de rastreo. No hay que hacer nada.'])];
+        }
+
+        return [];
     }
 
     /** The same hour, that many days of Monday to Saturday later, by San Diego's clock. A Sunday counts from its end. */

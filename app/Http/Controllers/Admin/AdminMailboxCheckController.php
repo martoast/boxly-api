@@ -301,6 +301,7 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
             }
             $messages[] = ['id' => MailboxNoticeStore::WEB . $m['message_id'], 'at' => $at, 'text' => trim($m['text']), 'numbers' => MailboxNoticeText::trackingNumbers($text)];
         }
+        if ($messages) \App\Services\MailboxAlerts::readerStarted();
         $saved = $messages ? (new MailboxNoticeStore())->save('import', $messages, web: true) : ['created' => 0, 'updated' => 0, 'filled' => 0];
 
         return response()->json(['created' => $saved['created'], 'updated' => $saved['updated'], 'filled' => $saved['filled'], 'skipped_ids' => $skipped]);

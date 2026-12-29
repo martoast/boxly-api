@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -716,6 +717,12 @@ class MailboxReconciler
 
         $view = self::reconcile($scans, $notices, $pickups, $resolutions, now()->getTimestamp(), self::ts(DB::table('mailbox_notices')->min('received_at')),
             (bool) config('mailbox.near_matches'), self::ts(DB::table('mailbox_pickups')->where('source', 'receipt')->min('picked_up_at')), $tijuana);
+        // CLEAN START (Alex 2026-12-29: "start clean from today so that it's not messy for them"): pickups before it are not shown and tell nobody.
+        // Nothing is deleted, and what was still waiting at the PO box is in the next pickup, whenever it was announced
+        if ($start = config('mailbox.start_at')) {
+            $start = Carbon::parse($start)->getTimestamp();
+            $view['chapters'] = array_values(array_filter($view['chapters'], fn ($c) => $c['cutoff'] >= $start));
+        }
         if ($cut) {
             $view['chapters'] = array_values(array_filter($view['chapters'], fn ($c) => $c['cutoff'] >= $from && $c['cutoff'] <= $to + self::PICKUP_BEFORE));
         }
