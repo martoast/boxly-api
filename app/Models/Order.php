@@ -192,6 +192,9 @@ class Order extends Model
             }
         });
 
+        // The photos of what went into its boxes outlive the order (App\Services\BoxPhotos)
+        static::deleting(fn ($order) => app(\App\Services\BoxPhotos::class)->orderDeleted($order));
+
         // Watcher: append EVERY status transition to the order_status_events
         // outbox (queued job → one row). External consumers (Jarvis's CRM sync)
         // pull these past a cursor — exact events instead of diffing lists.

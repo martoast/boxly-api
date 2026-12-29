@@ -149,6 +149,7 @@ class AdminBoxPrepController extends Controller
                 foreach (array_slice($plan['orders'], 1) as $src) {
                     $source = $orders[$src->id];
                     foreach ($source->items as $item) { $item->order_id = $target->id; $item->save(); }
+                    app(\App\Services\BoxPhotos::class)->merge($source, $target); // before its boxes go
                     $source->boxes()->delete();
                     $source->delete();
                 }

@@ -41,6 +41,7 @@ use App\Http\Controllers\Admin\AdminTokenController;
 use App\Http\Controllers\Admin\AdminDropOffReceiptController;
 use App\Http\Controllers\Admin\AdminLabelScanController;
 use App\Http\Controllers\Admin\AdminMailboxCheckController;
+use App\Http\Controllers\Admin\AdminBoxPhotoController;
 
 /*
 |--------------------------------------------------------------------------
@@ -182,6 +183,13 @@ Route::middleware(['auth:sanctum', 'arrivals.reader'])->get('/label-scans/arriva
 Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/notices/ingest', [AdminMailboxCheckController::class, 'ingest']);
 // …and the PO box's emailed Square receipts (its flat $1 per package IS the count).
 Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/receipts/ingest', [AdminMailboxCheckController::class, 'ingestReceipts']);
+
+// BOX CONTENT PHOTOS for the customer's WhatsApp (Suite, 2026-12-29): its own token ability ('box-photos:updates') or an admin; outside the
+// group below for the same reason.
+Route::middleware(['auth:sanctum', 'box-photos.updates'])->prefix('box-photos/updates')->group(function () {
+    Route::get('/', [AdminBoxPhotoController::class, 'updates']);
+    Route::post('/told', [AdminBoxPhotoController::class, 'told']);
+});
 
 // Every route below takes a full token or a session only (a limited token is refused: FullAccessToken).
 Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
@@ -363,6 +371,8 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::get('/{order}', [OrderController::class, 'show']);
         Route::put('/{order}', [OrderController::class, 'update']);
         Route::delete('/{order}', [OrderController::class, 'destroy']);
+
+        Route::get('/{order}/box-photos', [AdminBoxPhotoController::class, 'customer'])->whereNumber('order'); // what went into their boxes
 
         Route::put('/{order}/complete', [OrderController::class, 'complete']);
         Route::put('/{order}/reopen', [OrderController::class, 'reopen']);
@@ -651,6 +661,18 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::get('/{key}', [AdminMailboxCheckController::class, 'show'])->where('key', 'open|[sp][0-9]+');
         });
 
+        // Box content photos ("Fotos de la caja") — what went into each box of an order. Mirrored under /employee.
+        Route::get('/box-photos/day', [AdminBoxPhotoController::class, 'day']);
+        Route::get('/box-photos/orders', [AdminBoxPhotoController::class, 'search']);
+        Route::patch('/box-photos/{photo}', [AdminBoxPhotoController::class, 'update'])->whereNumber('photo');
+        Route::delete('/box-photos/{photo}', [AdminBoxPhotoController::class, 'destroy'])->whereNumber('photo');
+        Route::post('/box-photos/{photo}/restore', [AdminBoxPhotoController::class, 'restore'])->whereNumber('photo');
+        Route::get('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'show'])->whereNumber('order');
+        Route::post('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'store'])->whereNumber('order');
+        Route::patch('/orders/{order}/box-photos/settings', [AdminBoxPhotoController::class, 'settings'])->whereNumber('order');
+        Route::post('/orders/{order}/box-photos/holds', [AdminBoxPhotoController::class, 'hold'])->whereNumber('order');
+        Route::patch('/box-photos/holds/{hold}', [AdminBoxPhotoController::class, 'resolveHold'])->whereNumber('hold'); // admins only: a person decides
+
         // Drop-off receipts — proof we received something handed over in person.
         // Mirrored under /employee below so Mau can create them at the warehouse.
         Route::prefix('drop-off-receipts')->group(function () {
@@ -747,6 +769,17 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::delete('/resolutions/{resolution}', [AdminMailboxCheckController::class, 'destroyResolution']);
             Route::get('/{key}', [AdminMailboxCheckController::class, 'show'])->where('key', 'open|[sp][0-9]+');
         });
+
+        // Box content photos ("Fotos de la caja") — what went into each box of an order. Same controller as /admin.
+        Route::get('/box-photos/day', [AdminBoxPhotoController::class, 'day']);
+        Route::get('/box-photos/orders', [AdminBoxPhotoController::class, 'search']);
+        Route::patch('/box-photos/{photo}', [AdminBoxPhotoController::class, 'update'])->whereNumber('photo');
+        Route::delete('/box-photos/{photo}', [AdminBoxPhotoController::class, 'destroy'])->whereNumber('photo');
+        Route::post('/box-photos/{photo}/restore', [AdminBoxPhotoController::class, 'restore'])->whereNumber('photo');
+        Route::get('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'show'])->whereNumber('order');
+        Route::post('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'store'])->whereNumber('order');
+        Route::patch('/orders/{order}/box-photos/settings', [AdminBoxPhotoController::class, 'settings'])->whereNumber('order');
+        Route::post('/orders/{order}/box-photos/holds', [AdminBoxPhotoController::class, 'hold'])->whereNumber('order');
 
         // Drop-off receipts — same controller as /admin/drop-off-receipts.
         Route::prefix('drop-off-receipts')->group(function () {

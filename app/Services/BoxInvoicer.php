@@ -66,10 +66,13 @@ class BoxInvoicer
     /** The order's boxes replaced and its consolidation fields set (status awaiting_payment). No Stripe, no email. */
     public function applyBoxes(Order $order, array $priced, string $shipDate): void
     {
+        $photos = app(BoxPhotos::class);
+        $before = $photos->boxesLocked($order);
         $order->boxes()->delete();
         foreach ($priced['entries'] as $entry) {
             OrderBox::create(['order_id' => $order->id] + $entry);
         }
+        $photos->rearrange($order, $before, 'rebilled'); // the photos of each box stay with it
         $entries = $priced['entries'];
         $primary = $entries[0];
         $single = count($entries) === 1;

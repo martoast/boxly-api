@@ -82,3 +82,6 @@ Schedule::call(fn () => \App\Http\Controllers\AdminTelemetryController::refresh(
 // PO box check (Alex 2026-12-28): an email when a pickup is missing packages or its receipt, or the PO box's notices or receipts stop.
 // Once each (table mailbox_alerts); its very first run only remembers what is already there.
 Schedule::call($inProcess('boxly:mailbox-alerts'))->name('boxly:mailbox-alerts')->everyTenMinutes()->withoutOverlapping();
+
+// A box marked "puede que no se pueda enviar" (Alex 2026-12-29): one mail to the team, within a minute, tried again when it fails
+Schedule::call($inProcess('boxly:box-hold-mails'))->name('boxly:box-hold-mails')->everyMinute()->withoutOverlapping()->when(fn () => \App\Console\Commands\BoxHoldMailsCommand::waiting());
