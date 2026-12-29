@@ -48,3 +48,10 @@ chat and tapping Finalizar re-adds that chat's lines at checkout (the quote adds
 - [x] Tests: Alex's jacket Black→White, same colour unchanged, colour change, "5 Inch" untouched, no colour untouched; summary line keys + photo
 ### Review
 - One place (the cart API) fixes the name for the chat, the box, the purchase request and the invoice. Full suite 453 OK.
+
+## Box photos: "Volver a tomar" (Alex 2026-12-29)
+- [x] POST /orders/{order}/box-photos takes `replaces`; one transaction; migration adds order_box_photos.replaced_by_id
+- [x] The proof of a hold is never replaced; already replaced or deleted: the new one is saved anyway, and it says so
+- [x] Undo = POST /box-photos/{old}/restore: the old one back and the new one deleted, together
+### Review
+- BoxPhotos::retake / undoRetake; BoxPhotoView keeps the place and lists `replaced` ("Fotos anteriores") apart from `deleted`. Tests in BoxPhotoTest.

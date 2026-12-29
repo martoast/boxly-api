@@ -58,7 +58,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         Schema::create('order_items', function (Blueprint $t) {
             $t->id(); $t->foreignId('order_id'); $t->string('product_name')->nullable(); $t->boolean('arrived')->default(false); $t->timestamp('arrived_at')->nullable(); $t->timestamps();
         });
-        foreach (['2026_12_08_000000_create_box_prep_bills_table', '2026_12_29_010000_create_order_box_photos_table'] as $m) {
+        foreach (['2026_12_08_000000_create_box_prep_bills_table', '2026_12_29_010000_create_order_box_photos_table', '2026_12_29_020000_add_replaced_by_to_order_box_photos_table'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/{$m}.php", '--force' => true]);
         }
         Mail::fake();
@@ -1163,5 +1163,228 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $this->later(61);
         $this->artisan('boxly:box-hold-mails');
         Mail::assertSent(BoxHoldMail::class, 2);
+    }
+
+    // ---- "Volver a tomar" -------------------------------------------------------------------------
+
+    private function retake(OrderBoxPhoto $old, array $over = [], ?Order $in = null): \Illuminate\Testing\TestResponse
+    {
+        $new = UploadedFile::fake()->createWithContent('b.jpg', base64_decode(self::JPEG) . 'new' . ++$this->n);
+
+        return $this->send($in ?? $old->order_id, $over + ['replaces' => $old->id, 'file' => $new]);
+    }
+
+    public function test_a_retake_takes_the_place_of_the_main_photo_and_undo_puts_it_back(): void
+    {
+        $o = $this->order($this->customer(), ['Large', 'Small']);
+        $first = $this->photo($o, 2, ['taken_at' => '2026-12-30T00:10:00Z']);
+        $old = $this->photo($o, 2, ['taken_at' => '2026-12-30T00:20:00Z', 'note' => 'tenis']);
+        $last = $this->photo($o, 2, ['taken_at' => '2026-12-30T00:30:00Z']);
+        $this->patchJson("/admin/box-photos/{$old->id}", ['main' => true])->assertOk();
+        $this->later(12);
+        // the number the phone had does not matter: it goes where the old one is
+        $r = $this->retake($old, ['box_number' => 1, 'taken_at' => '2026-12-30T01:12:00Z', 'client_id' => 're', 'uploaded_by_name' => 'Mau'])->assertStatus(201)
+            ->assertJsonPath('photo.box_number', 2)->assertJsonPath('photo.retake', ['of' => $old->id, 'done' => true, 'kept' => null])->assertJsonPath('photo.duplicate_of', null);
+        $this->assertStringStartsWith('Foto cambiada: Caja 2 (Small', $r->json('message'));
+        $id = $r->json('photo.id');
+        $d = $this->detail($o);
+        $this->assertSame([$first->id, $id, $last->id], array_column($d['boxes'][1]['photos'], 'id'), 'the same place');
+        $this->assertSame([false, true, false], array_column($d['boxes'][1]['photos'], 'main'));
+        $this->assertSame([0, [$old->id], ['photo' => $id, 'by' => 'Mau', 'at' => '2026-12-30T01:12:00+00:00'], 'tenis', 2], [$d['deleted'], array_column($d['replaced'], 'id'), $d['replaced'][0]['replaced'], $d['replaced'][0]['note'], $d['replaced'][0]['box_number']]);
+        $this->assertSame([$first->id, $id, $last->id], $this->sees($o)[2]);
+        Storage::disk('spaces')->assertExists($old->path);
+        $this->assertSame(['main', 'replaced'], $this->what(OrderBoxPhoto::withTrashed()->find($old->id)));
+
+        // sent again: the same answer, nothing new
+        $this->retake($old, ['client_id' => 're'])->assertStatus(200)->assertJsonPath('photo.id', $id)->assertJsonPath('photo.retake.done', true);
+        $this->assertSame(4, OrderBoxPhoto::withTrashed()->count());
+
+        // undo: one call, and twice is the same as once
+        foreach ([1, 2] as $_) {
+            $this->postJson("/admin/box-photos/{$old->id}/restore")->assertOk()->assertJsonPath('photo.deleted', false)->assertJsonPath('photo.replaced', null);
+            $d = $this->detail($o);
+            $this->assertSame([[$first->id, $old->id, $last->id], [false, true, false], [], 1], [array_column($d['boxes'][1]['photos'], 'id'), array_column($d['boxes'][1]['photos'], 'main'), $d['replaced'], $d['deleted']]);
+            $this->assertSame([$first->id, $old->id, $last->id], $this->sees($o)[2]);
+            $this->actingAs($this->admin);
+        }
+        $this->assertSame(['late', 'retake', 'undone'], $this->what(OrderBoxPhoto::withTrashed()->find($id)));
+        $this->assertSame(1, OrderBoxPhoto::withTrashed()->where('is_main', true)->count());
+    }
+
+    public function test_a_retake_of_a_hidden_photo_stays_hidden(): void
+    {
+        $o = $this->order($this->customer());
+        [$old, $other] = [$this->photo($o), $this->photo($o)];
+        $this->patchJson("/admin/box-photos/{$old->id}", ['hidden' => true])->assertOk();
+        $id = $this->retake($old)->assertStatus(201)->assertJsonPath('photo.hidden', true)->assertJsonPath('photo.visible', false)->json('photo.id');
+        $this->assertSame([1 => [$other->id]], $this->sees($o));
+        // shown on purpose, and taken back: what was hidden before is hidden again
+        $this->actingAs($this->admin)->patchJson("/admin/box-photos/{$id}", ['hidden' => false])->assertOk();
+        $this->postJson("/admin/box-photos/{$old->id}/restore")->assertOk()->assertJsonPath('photo.hidden', true);
+        $this->assertSame([1 => [$other->id]], $this->sees($o));
+    }
+
+    public function test_a_retake_of_a_photo_without_a_box_or_to_be_checked(): void
+    {
+        $o = $this->order($this->customer(), ['Large', 'Small']);
+        $loose = $this->photo($o);
+        $this->retake($loose)->assertStatus(201)->assertJsonPath('photo.box_number', null)->assertJsonPath('photo.needs_check', false);
+        $lost = $this->photo($o, 2);
+        $this->told($o, 2, $lost)->assertStatus(201);
+        $this->bill($o, ['Large', 'Medium']);
+        $id = $this->retake($lost, ['box_number' => 2, 'box_label' => 'Small 42x27x32'])->assertStatus(201)->assertJsonPath('photo.box_number', null)->assertJsonPath('photo.needs_check', true)->assertJsonPath('photo.was_box', 'estaba en Caja 2, Small')->json('photo.id');
+        $d = $this->detail($o);
+        $this->assertCount(2, $d['unassigned']);
+        $this->assertCount(2, $d['replaced']);
+        // put in its box: what the customer was told goes along, as with the first one
+        $this->patchJson("/admin/box-photos/{$id}", ['box_number' => 2])->assertOk();
+        $this->assertSame(2, OrderBoxPhotoUpdate::first()->box_number);
+        // it is in another box by now, so undo brings the old one back and leaves it
+        $this->assertStringContainsString('La nueva también se queda', $this->postJson("/admin/box-photos/{$lost->id}/restore")->assertOk()->assertJsonPath('photo.needs_check', true)->json('message'));
+        $this->assertNull(OrderBoxPhoto::find($id)->deleted_at);
+    }
+
+    public function test_the_proof_of_a_hold_is_not_replaced(): void
+    {
+        $o = $this->order($this->customer());
+        $proof = $this->photo($o);
+        $hold = $this->hold($o, $proof);
+        $r = $this->retake($proof)->assertStatus(201)->assertJsonPath('photo.retake', ['of' => $proof->id, 'done' => false, 'kept' => 'proof'])->assertJsonPath('photo.box_number', 1);
+        $this->assertStringContainsString('también se queda', $r->json('message'));
+        $this->assertSame([], $this->sees($o), 'the box is in review');
+        $this->assertCount(2, $this->detail($o)['boxes'][0]['photos']);
+        // taken out of the box: its photo stays hidden, and the new one of what is left is shown
+        $this->patchJson("/admin/box-photos/holds/{$hold}", ['resolution' => 'retirado'])->assertOk();
+        $this->assertSame([1 => [$r->json('photo.id')]], $this->sees($o));
+        $this->assertSame('proof', $this->retake($proof)->assertJsonPath('photo.hidden', false)->json('photo.retake.kept'), 'also when it was decided');
+        // still waiting for its hold, which is on the phone
+        $soon = $this->photo($o, 1, ['for_hold' => 1]);
+        $this->retake($soon)->assertJsonPath('photo.retake.kept', 'proof');
+        $this->hold($o, $soon);
+        // the new one became a proof: undo does not hide it
+        $a = $this->photo($o);
+        $b = OrderBoxPhoto::find($this->retake($a)->json('photo.id'));
+        $this->hold($o, $b);
+        $this->postJson("/admin/box-photos/{$a->id}/restore")->assertOk()->assertJsonPath('photo.deleted', false);
+        $this->assertNull($b->fresh()->deleted_at);
+    }
+
+    public function test_a_photo_somebody_else_already_replaced_or_deleted(): void
+    {
+        $o = $this->order($this->customer(), ['Large', 'Small']);
+        [$old, $gone] = [$this->photo($o, 2), $this->photo($o, 2)];
+        $one = $this->retake($old)->json('photo.id');
+        $r = $this->retake($old, ['box_number' => 2])->assertStatus(201)->assertJsonPath('photo.box_number', 2)->assertJsonPath('photo.retake.kept', 'replaced');
+        $this->assertStringContainsString('ya la había cambiado otra persona', $r->json('message'));
+        $this->assertSame($one, OrderBoxPhoto::withTrashed()->find($old->id)->replaced_by_id, 'who changed it first stays written');
+        $this->deleteJson("/admin/box-photos/{$gone->id}")->assertOk();
+        $this->assertStringContainsString('ya estaba borrada', $this->retake($gone)->assertStatus(201)->assertJsonPath('photo.box_number', 2)->assertJsonPath('photo.retake.kept', 'deleted')->json('message'));
+        $this->assertCount(3, $this->detail($o)['boxes'][1]['photos']);
+
+        // the new one was taken again too: undoing the first change would throw away somebody's photo
+        $two = $this->retake(OrderBoxPhoto::find($one))->assertJsonPath('photo.retake.done', true)->json('photo.id');
+        $this->postJson("/admin/box-photos/{$old->id}/restore")->assertStatus(409)->assertJsonPath('code', 'changed_again');
+        $this->postJson("/admin/box-photos/{$one}/restore")->assertOk();
+        $this->postJson("/admin/box-photos/{$old->id}/restore")->assertOk();
+        $this->assertSame([false, true, true], array_map(fn ($id) => OrderBoxPhoto::withTrashed()->find($id)->trashed(), [$old->id, $one, $two]));
+
+        // known only by the phone's id; and one that never got here
+        $this->retake($old, ['replaces' => $old->client_id])->assertStatus(201)->assertJsonPath('photo.retake.of', $old->id)->assertJsonPath('photo.retake.done', true);
+        $this->retake($old, ['replaces' => 'never-sent', 'box_number' => 1])->assertStatus(201)->assertJsonPath('photo.box_number', 1)->assertJsonPath('photo.retake.kept', 'deleted');
+    }
+
+    public function test_two_people_retake_the_same_photo_at_once(): void
+    {
+        $o = $this->order($this->customer());
+        $old = $this->photo($o);
+        $works = $this->app->make(BoxPhotoImages::class);
+        // the other person's gets in after this one found the old photo and before it saves
+        $this->app->instance(BoxPhotoImages::class, new class($works, fn () => $this->retake($old, ['client_id' => 'first'])->assertStatus(201)) extends BoxPhotoImages {
+            private bool $in = false;
+            public function __construct(private $works, private \Closure $other) {}
+            public function copies(string $file, string $mime, ?string $preview = null): array
+            {
+                if (! $this->in) { $this->in = true; ($this->other)(); }
+
+                return $this->works->copies($file, $mime, $preview);
+            }
+        });
+        $this->retake($old, ['client_id' => 'second'])->assertStatus(201)->assertJsonPath('photo.retake.kept', 'replaced')->assertJsonPath('photo.box_number', 1);
+        $first = OrderBoxPhoto::where('client_id', 'first')->first();
+        $this->assertSame($first->id, OrderBoxPhoto::withTrashed()->find($old->id)->replaced_by_id);
+        $this->assertCount(2, $this->detail($o)['boxes'][0]['photos'], 'nobody\'s photo is lost');
+    }
+
+    public function test_a_retake_never_reaches_another_order(): void
+    {
+        [$o, $beto] = [$this->order($this->customer(), ['Large', 'Small']), $this->order($this->customer('Beto'), ['Large', 'Small'])];
+        $his = $this->photo($beto, 1);
+        $r = $this->retake($his, [], $o)->assertStatus(422)->assertJsonPath('code', 'photo_of_another_order');
+        $this->assertStringContainsString($beto->order_number, $r->json('message'));
+        $this->retake($his, ['replaces' => 9999])->assertStatus(422)->assertJsonPath('code', 'photo_not_found');
+        $this->assertSame(1, OrderBoxPhoto::withTrashed()->count());
+        $this->assertCount(1, array_filter(Storage::disk('spaces')->allFiles(), fn ($f) => str_contains($f, 'original')), 'refused before anything was stored');
+
+        // moved to another box, and then to another order, after the camera opened: the new one is of the same thing
+        $p = $this->photo($o, 1);
+        $this->patchJson("/admin/box-photos/{$p->id}", ['box_number' => 2])->assertOk();
+        $n = $this->retake($p, ['box_number' => 1])->assertStatus(201)->assertJsonPath('photo.box_number', 2)->json('photo.id');
+        $this->patchJson("/admin/box-photos/{$n}", ['order_id' => $beto->id, 'box_number' => 1])->assertOk();
+        $this->retake(OrderBoxPhoto::find($n), ['box_number' => 2], $o)->assertStatus(201)->assertJsonPath('photo.order_id', $beto->id)->assertJsonPath('photo.box_number', 1)->assertJsonPath('photo.retake.done', true);
+
+        // billed again with the boxes the other way round: the old one, its new one and undo stay together
+        $o = $this->order($this->customer(), ['Large@20', 'Small@6']);
+        $p = $this->photo($o, 1);
+        $n = $this->retake($p)->json('photo.id');
+        $this->bill($o, ['Small@6', 'Large@20']);
+        $this->assertSame([2, 2], [OrderBoxPhoto::find($n)->box_number, OrderBoxPhoto::withTrashed()->find($p->id)->box_number]);
+        $this->postJson("/admin/box-photos/{$p->id}/restore")->assertJsonPath('photo.box_number', 2);
+        $this->assertSame([$p->id], array_column($this->detail($o)['boxes'][1]['photos'], 'id'));
+        // merged into another order while the photo waited on the phone
+        DB::table('order_merges')->insert(['order_id' => 777, 'order_number' => 'OLD', 'into_order_id' => $o->id]);
+        $this->send(777, ['replaces' => $p->id, 'box_number' => 1])->assertStatus(201)->assertJsonPath('photo.order_id', $o->id)->assertJsonPath('photo.box_number', 2)->assertJsonPath('photo.needs_check', false);
+    }
+
+    public function test_what_the_customer_is_told_after_a_retake(): void
+    {
+        $o = $this->order($this->customer());
+        $old = $this->photo($o);
+        $this->later(20);
+        $id = $this->retake($old)->json('photo.id');
+        // not told yet: the 30 minutes start again, and the new one goes
+        $u = $this->updates()[0];
+        $this->assertSame([$id, 1, '2026-12-30T01:20:00+00:00', null, true], [$u['main_photo']['id'], $u['photo_count'], $u['last_photo_at'], $u['told_at'], $u['order_complete']]);
+        $this->assertSame('2026-12-30T01:50:00+00:00', $this->detail($o)['order']['notify_at']);
+        // Suite read the old one just before: its message counts for the box
+        $this->told($o, 1, $old)->assertStatus(201)->assertJsonPath('data.box_number', 1);
+        $this->later(60);
+        $again = $this->retake(OrderBoxPhoto::find($id))->json('photo.id');
+        $u = $this->updates()[0];
+        $this->assertSame([$again, '2026-12-30T01:32:00+00:00'], [$u['main_photo']['id'], $u['told_at']], 'told: no second message');
+        $this->assertSame([null, '2026-12-30T01:32:00+00:00'], [$this->detail($o)['order']['notify_at'], $this->detail($o)['order']['told_at']]);
+        $this->assertSame([1 => [$again]], $this->sees($o));
+        $this->assertStringNotContainsString('retake', $this->actingAs($o->user)->getJson("/orders/{$o->id}/box-photos")->getContent());
+        $this->actingAs($this->admin)->postJson("/admin/box-photos/{$id}/restore")->assertOk();
+        $this->assertSame([1 => [$id]], $this->sees($o));
+        $this->assertSame('2026-12-30T01:32:00+00:00', $this->updates()[0]['told_at']);
+    }
+
+    public function test_who_can_retake(): void
+    {
+        $o = $this->order($me = $this->customer());
+        $old = $this->photo($o);
+        foreach ([$this->staff('shopping'), $me] as $u) foreach (['admin', 'employee'] as $ns) $this->send($o, ['replaces' => $old->id], $u, $ns)->assertStatus(403);
+        $mau = $this->staff('warehouse');
+        $id = $this->send($o, ['replaces' => $old->id], $mau, 'employee')->assertStatus(201)->assertJsonPath('photo.retake.done', true)->json('photo.id');
+        $this->assertSame('Mau', $this->detail($o)['replaced'][0]['replaced']['by']);
+        $this->actingAs($mau)->postJson("/employee/box-photos/{$old->id}/restore")->assertOk();
+        // the Pal's key, saying who
+        $this->app['auth']->forgetGuards();
+        $pal = ['Authorization' => 'Bearer ' . $this->admin->createToken('pal')->plainTextToken, 'Accept' => 'application/json'];
+        $this->post("/admin/orders/{$o->id}/box-photos", ['replaces' => (string) $old->id, 'client_id' => 'pal-1', 'source' => 'pal', 'uploaded_by_name' => 'Erick T.', 'file' => UploadedFile::fake()->createWithContent('a.jpg', base64_decode(self::JPEG))], $pal)
+            ->assertStatus(201)->assertJsonPath('photo.duplicate_of', null)->assertJsonPath('photo.retake.done', true);
+        $this->assertSame('Erick T.', $this->detail($o)['replaced'][0]['replaced']['by']);
+        $this->app['auth']->forgetGuards();
+        $this->post("/admin/orders/{$o->id}/box-photos", ['replaces' => $old->id], ['Authorization' => 'Bearer ' . $this->admin->createToken('suite', ['box-photos:updates'])->plainTextToken, 'Accept' => 'application/json'])->assertStatus(403);
     }
 }

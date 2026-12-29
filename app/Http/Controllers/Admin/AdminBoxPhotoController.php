@@ -117,20 +117,24 @@ class AdminBoxPhotoController extends Controller
      * with several keeps the photo "sin caja asignada". box_label and box_ref: the box's label and ref as the phone had them; when that box
      * has another number by now the photo goes to it, and when it is gone, or cannot be told from another, the photo is saved to be checked (also
      * always when {order} is one that was merged into another: its box 1 is not this one's). duplicate_of: the order already has the same picture. preview: the phone's own JPEG of a HEIC. for_hold=1: keep it from
-     * the customer until its hold arrives. Also taken_at, note, source (app | pal | admin), uploaded_by_name.
+     * the customer until its hold arrives. replaces: "volver a tomar", the id (or the client_id) of the photo this one is taken instead of: it goes in
+     * the box that one is in now, whatever box_number says, and that one leaves the screen for the record in the same moment (restore undoes both);
+     * photo.retake says whether it was replaced or why not. Also taken_at, note, source (app | pal | admin), uploaded_by_name.
      */
     public function store(Request $request, string $order)
     {
         $data = $request->validate([
             'client_id' => 'required|string|max:100', 'box_number' => 'nullable|integer|min:1', 'box_label' => 'nullable|string|max:255', 'box_ref' => 'nullable|string|max:100', 'taken_at' => 'nullable|date', 'note' => 'nullable|string|max:500',
-            'source' => 'nullable|in:app,pal,admin', 'uploaded_by_name' => 'nullable|string|max:255', 'for_hold' => 'nullable|boolean',
-        ], ['client_id.*' => 'Falta el identificador de la foto (client_id): evita que se guarde dos veces.', 'taken_at.*' => 'No entendí la fecha de la foto (taken_at).', 'note.max' => 'La nota puede tener hasta 500 letras.']);
+            'source' => 'nullable|in:app,pal,admin', 'uploaded_by_name' => 'nullable|string|max:255', 'for_hold' => 'nullable|boolean', 'replaces' => 'nullable|regex:/^[\w-]{1,100}$/',
+        ], ['client_id.*' => 'Falta el identificador de la foto (client_id): evita que se guarde dos veces.', 'taken_at.*' => 'No entendí la fecha de la foto (taken_at).', 'replaces.*' => 'No encontré la foto que se quiere cambiar.', 'note.max' => 'La nota puede tener hasta 500 letras.']);
         if ($same = $this->sameClientId($data['client_id'], $request, true)) {
             return $same;
         }
         [$file, $mime] = $this->photoFile($request);
         $found = $this->photos->find($order) ?? $this->refuse(404, 'order_not_found', 'Esa orden ya no existe. Elige en qué orden va la foto.');
-        if (empty($data['box_label']) && $found->id === (int) $order) $this->boxOf($found, $this->photos->boxes($found), $data['box_number'] ?? null); // refused before the file is stored
+        $old = empty($data['replaces']) ? null : $this->toReplace((string) $data['replaces'], (int) $order, $found);
+        if ($old) $found = $this->photos->find($old->order_id) ?? $this->refuse(404, 'order_not_found', 'La orden de esa foto ya no existe. Elige en qué orden va la nueva.');
+        elseif (empty($data['box_label']) && $found->id === (int) $order) $this->boxOf($found, $this->photos->boxes($found), $data['box_number'] ?? null); // refused before the file is stored
 
         $folder = 'box-photos/' . now()->format('Y-m') . "/{$found->id}/" . Str::random(20);
         $copies = app(BoxPhotoImages::class)->copies($file->getRealPath(), $mime, $this->preview($request));
@@ -142,12 +146,16 @@ class AdminBoxPhotoController extends Controller
 
         $taken = $this->time($data['taken_at'] ?? null);
         try {
-            $photo = DB::transaction(function () use ($order, $data, $request, $file, $mime, $paths, $copies, $taken, &$twin) {
-                $o = $this->photos->find($order, lock: true) ?? $this->refuse(404, 'order_not_found', 'Esa orden ya no existe. Elige en qué orden va la foto.');
+            $photo = DB::transaction(function () use ($order, $data, $request, $file, $mime, $paths, $copies, $taken, $old, &$twin) {
+                $o = $this->photos->find($old->order_id ?? $order, lock: true) ?? $this->refuse(404, 'order_not_found', 'Esa orden ya no existe. Elige en qué orden va la foto.');
                 $boxes = $this->photos->boxesLocked($o);
-                [$box, $lost, $check] = $this->boxAsSeen($o, $boxes, (int) $order, $data, $taken);
+                if ($old) {
+                    $old = OrderBoxPhoto::withTrashed()->whereKey($old->id)->lockForUpdate()->first();
+                    if ($old->order_id !== $o->id) $this->refuse(503, 'changed', 'La foto acaba de cambiar de orden. Se intenta de nuevo sola.'); // the phone asks again
+                }
+                [$box, $lost, $check] = $old ? $this->boxOfOld($old, $boxes) : $this->boxAsSeen($o, $boxes, (int) $order, $data, $taken);
                 $sha = hash_file('sha256', $file->getRealPath());
-                $twin = OrderBoxPhoto::where('order_id', $o->id)->where('sha256', $sha)->orderBy('id')->first(); // kept anyway: evidence is never dropped
+                $twin = OrderBoxPhoto::where('order_id', $o->id)->where('sha256', $sha)->when($old && ! $this->photos->stays($old), fn ($q) => $q->whereKeyNot($old->id))->orderBy('id')->first(); // kept anyway: evidence is never dropped
                 $photo = new OrderBoxPhoto($paths + [
                     'box_number' => $box['number'] ?? null, 'box_label' => $box['label'] ?? $lost['label'] ?? null, 'box' => BoxPhotos::snapshot($box, count($boxes)), 'was_box' => $lost, 'needs_check' => $check,
                     'mime' => $mime, 'size' => $file->getSize(), 'width' => $copies['width'], 'height' => $copies['height'], 'sha256' => $sha,
@@ -157,7 +165,8 @@ class AdminBoxPhotoController extends Controller
                 if ((int) $order !== $o->id || $lost || (isset($data['box_number']) && $photo->box_number !== (int) $data['box_number'])) {
                     $photo->log('late', ['from' => ['order_id' => (int) $order, 'box' => $data['box_number'] ?? null, 'label' => $data['box_label'] ?? null], 'to' => ['order_id' => $o->id, 'box' => $photo->box_number, 'label' => $box['label'] ?? null]]);
                 }
-                $photo->ofOrder($o)->save();
+                $photo->ofOrder($o);
+                empty($data['replaces']) ? $photo->save() : $this->photos->retake($old, $photo);
                 $this->photos->touch($o->id);
 
                 return $photo;
@@ -176,7 +185,7 @@ class AdminBoxPhotoController extends Controller
             throw $e;
         }
 
-        return response()->json(['success' => true, 'photo' => $this->view->photo($photo) + ['duplicate_of' => $twin?->id], 'message' => 'Foto guardada: ' . $this->place($photo) . '.'
+        return response()->json(['success' => true, 'photo' => $this->view->photo($photo) + ['duplicate_of' => $twin?->id], 'message' => ($photo->retake()['done'] ?? false ? 'Foto cambiada: ' : 'Foto guardada: ') . $this->place($photo) . '.' . $this->retakeWords($photo)
             . ($photo->needs_check ? ' La caja cambió: revisa en cuál va.' : ($photo->box_number === null && $photo->box['total'] > 1 ? " La orden tiene {$photo->box['total']} cajas: di en cuál va." : ''))
             . ($twin ? ' OJO: esta misma foto ya está en ' . ($twin->box_number ? "Caja {$twin->box_number}" : 'la orden, sin caja asignada') . '. Se guardaron las dos; borra la que sobre.' : '')
             . ($copies['display'] ? '' : ' No se pudo hacer la copia para verla en pantalla; el original está guardado.')], 201);
@@ -246,17 +255,23 @@ class AdminBoxPhotoController extends Controller
         return response()->json(['success' => true, 'photo' => $this->view->photo($saved), 'message' => 'Foto borrada. Se puede restaurar.']);
     }
 
-    /** Bring back a deleted photo, to the box it is in now. */
+    /** Bring back a deleted photo, to the box it is in now. One that was taken again comes back instead of the new one, which is deleted (undo, in one call). */
     public function restore(Request $request, int $photo)
     {
-        $saved = $this->change($photo, function (OrderBoxPhoto $p) use ($request) {
+        $stayed = false;
+        $saved = $this->change($photo, function (OrderBoxPhoto $p) use ($request, &$stayed) {
             if (! $p->trashed()) return [];
+            if ($new = $p->replaced_by_id ? OrderBoxPhoto::withTrashed()->whereKey($p->replaced_by_id)->lockForUpdate()->first() : null) {
+                for ($last = $new; $last?->replaced_by_id; ) $last = OrderBoxPhoto::withTrashed()->find($last->replaced_by_id);
+                if ($last?->id !== $new->id && ! $last?->trashed()) $this->refuse(409, 'changed_again', "La foto nueva ya se cambió otra vez ({$new->replaced()['by']}). Se quedó esa.");
+                $stayed = ! $this->photos->undoRetake($p, $new, $this->by($request));
+            }
             $p->log('restored', $this->by($request))->forceFill(['deleted_by' => null, 'deleted_at' => null])->save();
 
             return [$p->order_id];
         });
 
-        return response()->json(['success' => true, 'photo' => $this->view->photo($saved), 'message' => 'Foto restaurada: ' . $this->place($saved) . '.']);
+        return response()->json(['success' => true, 'photo' => $this->view->photo($saved), 'message' => 'Foto restaurada: ' . $this->place($saved) . '.' . ($stayed ? ' La nueva también se queda: está en una revisión o ya se puso en otra caja.' : '')]);
     }
 
     // ---- the order: its message and its holds -----------------------------------------------------
@@ -478,6 +493,39 @@ class AdminBoxPhotoController extends Controller
             'order_number' => $merged ? DB::table('order_merges')->where('order_id', $asked)->value('order_number') : $order->order_number], true];
     }
 
+    /** The photo a new one is taken instead of ("volver a tomar"). Null: it never got here, so there is nothing to replace. */
+    private function toReplace(string $id, int $asked, Order $order): ?OrderBoxPhoto
+    {
+        $old = OrderBoxPhoto::withTrashed()->where(ctype_digit($id) ? 'id' : 'client_id', $id)->first();
+        if (! $old) return ctype_digit($id) ? $this->refuse(422, 'photo_not_found', 'No encontré la foto que se quiere cambiar.') : null;
+        // somebody moved it to another order while the camera was open: the new one goes with it
+        $here = [$asked, $order->id];
+        if (! in_array($old->order_id, $here, true) && ! collect($old->history)->contains(fn ($h) => in_array($h['from']['order_id'] ?? null, $here, true))) {
+            $this->refuse(422, 'photo_of_another_order', "Esa foto es de otra orden ({$old->order_number}). Ábrela ahí para volver a tomarla.");
+        }
+
+        return $old;
+    }
+
+    /** The box of the photo that is taken again, as boxAsSeen says it: where that one is now, also when it waits to be checked. */
+    private function boxOfOld(OrderBoxPhoto $old, array $boxes): array
+    {
+        $box = $boxes[$old->box_number ?? 0] ?? null;
+
+        return [$box, $box ? null : $old->was_box, ! $box && ($old->needs_check || $old->box_number !== null)];
+    }
+
+    /** What happened to the photo this one was taken instead of, in one line. */
+    private function retakeWords(OrderBoxPhoto $p): string
+    {
+        return match ($p->retake()['kept'] ?? null) {
+            'proof' => ' La anterior está en una revisión (No se puede enviar), así que también se queda.',
+            'replaced' => ' La anterior ya la había cambiado otra persona: se guardaron las dos nuevas.',
+            'deleted' => ' La anterior ya estaba borrada: esta se guardó en la caja.',
+            default => '',
+        };
+    }
+
     /** A person said which box a photo that had lost its box is in: if the customer was already told about that lost box, the mark goes there too. */
     private function toldAgain(OrderBoxPhoto $photo, Order $order, array $box): void
     {
@@ -517,7 +565,7 @@ class AdminBoxPhotoController extends Controller
         $state = $p->trashed() ? ', borrada' : ($p->hidden_at ? ', oculta para el cliente' : '');
 
         return response()->json(['success' => true, 'photo' => $this->view->photo($p), 'already' => true, 'different_file' => $other,
-            'message' => 'Esa foto ya estaba guardada: ' . $this->place($p) . $state . '.' . ($other ? ' OJO: ahora llegó otra foto con el mismo identificador y NO se guardó. Mándala de nuevo como una foto nueva.' : '')]);
+            'message' => 'Esa foto ya estaba guardada: ' . $this->place($p) . $state . '.' . $this->retakeWords($p) . ($other ? ' OJO: ahora llegó otra foto con el mismo identificador y NO se guardó. Mándala de nuevo como una foto nueva.' : '')]);
     }
 
     /** The phone drops its copy after this answer: the original has to be in the storage. When it is not (it got lost on the way), here it is again. */

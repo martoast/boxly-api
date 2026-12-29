@@ -162,6 +162,48 @@ class BoxPhotos
         }
     }
 
+    /** Why a photo is not replaced by a new one: replaced | deleted (somebody did it already) | proof (of a "no se puede enviar", open or decided). Null: it can be. */
+    public function stays(OrderBoxPhoto $photo): ?string
+    {
+        return match (true) {
+            $photo->trashed() => $photo->replaced_by_id ? 'replaced' : 'deleted',
+            $photo->hidden_why === 'hold', (bool) $photo->hold_id, OrderBoxHold::whereJsonContains('photo_ids', $photo->id)->exists() => 'proof',
+            default => null,
+        };
+    }
+
+    /**
+     * "Volver a tomar": saves $new instead of $old, with its order already held. It takes over being the main photo and being hidden from the
+     * customer; its place among the photos: BoxPhotoView. $old null: it never got here (it was deleted on the phone).
+     */
+    public function retake(?OrderBoxPhoto $old, OrderBoxPhoto $new): void
+    {
+        $kept = $old ? $this->stays($old) : 'deleted';
+        // what a person hid stays hidden: the new one shows the same thing
+        if ($old?->hidden_why === 'staff' && ! $new->hidden_at) $new->fill($old->only(['hidden_at', 'hidden_why']));
+        $new->log('retake', ['of' => $old?->id, 'kept' => $kept])->fill(['is_main' => ! $kept && $old->is_main])->save();
+        if (! $kept) {
+            $old->log('replaced', ['photo' => $new->id, 'by_name' => $new->who(), 'main' => $old->is_main])
+                ->forceFill(['is_main' => false, 'replaced_by_id' => $new->id, 'deleted_by' => $new->uploaded_by, 'deleted_at' => now()])->save();
+        }
+    }
+
+    /**
+     * The retake of $old is taken back (its order already held; $old is saved by the caller): the new photo is deleted with it. It stays when it
+     * became something else since: put in another box, or the proof of a hold. False then.
+     */
+    public function undoRetake(OrderBoxPhoto $old, OrderBoxPhoto $new, array $by): bool
+    {
+        $old->replaced_by_id = null;
+        if ($new->trashed()) return true;
+        if ($this->stays($new) || [$new->order_id, $new->box_number] !== [$old->order_id, $old->box_number]) return false;
+        $old->is_main = $new->is_main;
+        if ($new->hidden_at && ! $old->hidden_at) $old->fill($new->only(['hidden_at', 'hidden_why']));
+        $new->log('undone', ['photo' => $old->id] + $by)->forceFill(['is_main' => false, 'deleted_by' => auth()->id(), 'deleted_at' => now()])->save();
+
+        return true;
+    }
+
     /** Boxes to recognise later: their rows are gone by then; one from another order has no number here. */
     private function remember(array $boxes, bool $own = true): array
     {

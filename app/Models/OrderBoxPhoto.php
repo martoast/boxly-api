@@ -22,6 +22,7 @@ class OrderBoxPhoto extends Model
         'width'       => 'integer',
         'height'      => 'integer',
         'hold_id'     => 'integer',
+        'replaced_by_id' => 'integer',
         'needs_check' => 'boolean',
         'is_main'     => 'boolean',
         'taken_at'    => 'datetime',
@@ -43,12 +44,29 @@ class OrderBoxPhoto extends Model
     }
 
     /** Adds one line to the photo's history (not saved yet). $what: moved | rebilled | edited | cleared | merged | deleted | restored | hidden | shown | held | resolved |
-     * box_changed (the same box, with other measures or weight) | late (it was on a phone while the order changed) | note | main | main_off | owner_changed. With the name: accounts are renamed and deleted. */
+     * box_changed (the same box, with other measures or weight) | late (it was on a phone while the order changed) | note | main | main_off | owner_changed | retake (this one was taken
+     * again instead of another: of, kept = why that one stayed) | replaced (by the photo `photo`) | undone (the retake was taken back). With the name: accounts are renamed and deleted. */
     public function log(string $what, array $extra = []): static
     {
         $this->history = [...($this->history ?? []), ['at' => now()->toIso8601String(), 'by' => auth()->id(), 'what' => $what] + $extra + ['by_name' => auth()->user()?->name]];
 
         return $this;
+    }
+
+    /** What this photo was taken again instead of: {of, done, kept: why that one was not replaced (proof | replaced | deleted)}. Null: an ordinary photo. */
+    public function retake(): ?array
+    {
+        $line = collect($this->history)->firstWhere('what', 'retake');
+
+        return $line ? ['of' => $line['of'], 'done' => ! $line['kept'], 'kept' => $line['kept']] : null;
+    }
+
+    /** Who took this photo again and when: {photo, by, at}. Null: it was not replaced (or that was undone). */
+    public function replaced(): ?array
+    {
+        $line = $this->replaced_by_id ? collect($this->history)->where('what', 'replaced')->last() : null;
+
+        return $line ? ['photo' => $this->replaced_by_id, 'by' => $line['by_name'], 'at' => $line['at']] : null;
     }
 
     public function who(): ?string

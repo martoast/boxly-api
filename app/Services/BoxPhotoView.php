@@ -25,7 +25,7 @@ class BoxPhotoView
      * Orders with their boxes and everything about their photos, read once for all of them.
      *
      * @param Collection<Order> $orders
-     * @return Collection of ['order', 'boxes' => [number => box + photos, visible, main, told, hold], 'unassigned', 'deleted', 'holds', 'settings', 'complete']
+     * @return Collection of ['order', 'boxes' => [number => box + photos, visible, main, told, hold], 'unassigned', 'deleted', 'replaced', 'holds', 'settings', 'complete']
      */
     public function load(Collection $orders): Collection
     {
@@ -42,7 +42,11 @@ class BoxPhotoView
 
     private function assemble(?Order $order, array $boxes, Collection $photos, Collection $told, Collection $holds, ?OrderBoxPhotoSetting $settings): array
     {
-        $live = $photos->reject->trashed()->sortBy(fn ($p) => [($p->taken_at ?? $p->created_at)->getTimestamp(), $p->id])->values();
+        // one that was taken again has the place of the first one
+        $before = $photos->whereNotNull('replaced_by_id')->keyBy('replaced_by_id');
+        $first = function (OrderBoxPhoto $p) use ($before) { while ($old = $before[$p->id] ?? null) $p = $old; return $p; };
+        $live = $photos->reject->trashed()->sortBy(fn ($p) => [(($f = $first($p))->taken_at ?? $f->created_at)->getTimestamp(), $f->id])->values();
+        [$replaced, $deleted] = $photos->filter->trashed()->sortBy('id')->values()->partition(fn ($p) => (bool) $p->replaced_by_id);
         $open = $holds->whereNull('resolved_at');
         $anyBox = $open->contains(fn ($h) => ! isset($boxes[$h->box_number ?? 0])); // it does not say which box: none is shown
         $refs = $order ? BoxMatch::refs($boxes) : [];
@@ -62,7 +66,7 @@ class BoxPhotoView
         }
         unset($b);
 
-        return ['order' => $order, 'boxes' => $boxes, 'unassigned' => $live->reject(fn ($p) => isset($boxes[$p->box_number ?? 0]))->values(), 'deleted' => $photos->filter->trashed()->values(),
+        return ['order' => $order, 'boxes' => $boxes, 'unassigned' => $live->reject(fn ($p) => isset($boxes[$p->box_number ?? 0]))->values(), 'deleted' => $deleted->values(), 'replaced' => $replaced->values(),
             'holds' => $holds, 'settings' => $settings, 'complete' => $boxes && collect($boxes)->every(fn ($b) => $b['visible']->isNotEmpty())];
     }
 
@@ -124,7 +128,7 @@ class BoxPhotoView
         ];
     }
 
-    /** The order's photos, per box. */
+    /** The order's photos, per box. `replaced`: the ones that were taken again ("Fotos anteriores"); `deleted` does not count them. */
     public function detail(array $o, bool $withDeleted = false): array
     {
         return [
@@ -133,6 +137,7 @@ class BoxPhotoView
                 'hold' => $b['hold'] ? $this->hold($b['hold']) : null, 'photos' => $b['photos']->map(fn ($p) => ($b['held'] ? ['visible' => false] : []) + $this->photo($p, $b['main']?->id === $p->id))], $o['boxes'])),
             'unassigned' => $o['unassigned']->map(fn ($p) => $this->photo($p)),
             'deleted' => $o['deleted']->count(),
+            'replaced' => $o['replaced']->map(fn ($p) => $this->photo($p)),
             'holds' => $o['holds']->map(fn ($h) => $this->hold($h))->values(),
         ] + ($withDeleted ? ['deleted_photos' => $o['deleted']->map(fn ($p) => $this->photo($p))] : []);
     }
@@ -181,7 +186,7 @@ class BoxPhotoView
             'by' => $p->who(), 'account' => $p->uploaded_by_account, 'source' => $p->source, 'note' => $p->note,
             'main' => (bool) ($main ?? $p->is_main), 'hidden' => (bool) $p->hidden_at, 'on_hold' => (bool) $p->hold_id, 'visible' => $this->canSee($p) && ($main !== null || ! $this->boxInReview($p)),
             'needs_check' => $p->needs_check, 'was_box' => $p->wasBoxWords() ? 'estaba en ' . $p->wasBoxWords() : null,
-            'deleted' => $p->trashed(), 'deleted_at' => $p->deleted_at?->toIso8601String(), 'history' => $p->history ?? [],
+            'deleted' => $p->trashed(), 'deleted_at' => $p->deleted_at?->toIso8601String(), 'replaced' => $p->replaced(), 'retake' => $p->retake(), 'history' => $p->history ?? [],
         ];
     }
 
