@@ -183,6 +183,7 @@ Route::middleware(['auth:sanctum', 'arrivals.reader'])->get('/label-scans/arriva
 Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/notices/ingest', [AdminMailboxCheckController::class, 'ingest']);
 // …and the PO box's emailed Square receipts (its flat $1 per package IS the count).
 Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/receipts/ingest', [AdminMailboxCheckController::class, 'ingestReceipts']);
+Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/notices/ingest-web', [AdminMailboxCheckController::class, 'ingestWeb']);
 
 // BOX CONTENT PHOTOS for the customer's WhatsApp (Suite, 2026-12-29): its own token ability ('box-photos:updates') or an admin; outside the
 // group below for the same reason.

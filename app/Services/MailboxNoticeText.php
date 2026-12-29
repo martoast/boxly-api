@@ -50,6 +50,14 @@ class MailboxNoticeText
         if (preg_match('/^(?:96\d{32}|1\d{33})$/', $s)) {
             return substr($s, -12);
         }
+        // THE PO BOX'S OWN SCANNER (its export, 2026-12-29: 91 of 463 notices). It keeps the tail of a longer barcode: 4 digits of the ZIP
+        // before a USPS number (26 digits), and "00" before a FedEx one (14). The check digit says it is one.
+        if (preg_match('/^\d{4}(9[1-5]\d{20})$/', $s, $m) && ! preg_match('/^9[1-5]/', $s) && self::mod10Valid($m[1])) {
+            return $m[1];
+        }
+        if (preg_match('/^00(\d{12})$/', $s, $m) && self::fedexValid($m[1])) {
+            return $m[1];
+        }
 
         return self::withoutZip($s);
     }
@@ -93,7 +101,11 @@ class MailboxNoticeText
         ksort($found);
         $out = [];
         foreach ($found as [, $tracking, $carrier]) {
-            $out[self::key($tracking)] ??= ['tracking' => $tracking, 'carrier' => $carrier];
+            $key = self::key($tracking);
+            if ($carrier === null && $key !== $tracking && ($hit = self::classify($key) ?? (self::fedexValid($key) ? [$key, 'fedex'] : null))) {
+                [$tracking, $carrier] = $hit; // the number people know, without what the PO box's scanner put before it
+            }
+            $out[$key] ??= ['tracking' => $tracking, 'carrier' => $carrier];
         }
 
         return array_values($out);
