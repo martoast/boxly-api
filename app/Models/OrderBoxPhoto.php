@@ -42,16 +42,17 @@ class OrderBoxPhoto extends Model
         return $this->belongsTo(User::class, 'uploaded_by');
     }
 
-    /** Adds one line to the photo's history (not saved yet). $what: moved | rebilled | edited | cleared | merged | deleted | restored | hidden | shown | held | resolved */
+    /** Adds one line to the photo's history (not saved yet). $what: moved | rebilled | edited | cleared | merged | deleted | restored | hidden | shown | held | resolved |
+     * box_changed (the same box, with other measures or weight) | late (it was on a phone while the order changed) | note | main | main_off | owner_changed. With the name: accounts are renamed and deleted. */
     public function log(string $what, array $extra = []): static
     {
-        $this->history = [...($this->history ?? []), ['at' => now()->toIso8601String(), 'by' => auth()->id(), 'what' => $what] + $extra];
+        $this->history = [...($this->history ?? []), ['at' => now()->toIso8601String(), 'by' => auth()->id(), 'what' => $what] + $extra + ['by_name' => auth()->user()?->name]];
 
         return $this;
     }
 
     public function who(): ?string
     {
-        return $this->uploaded_by_name ?: $this->uploader?->name;
+        return $this->uploaded_by_name ?: $this->uploaded_by_account ?: $this->uploader?->name;
     }
 }

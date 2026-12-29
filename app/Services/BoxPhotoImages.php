@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 
 /**
  * The copies of a box photo to look at. The original is never touched.
@@ -49,11 +50,39 @@ class BoxPhotoImages
         $out = ['width' => $width, 'height' => $height, 'thumb' => null, 'display' => null];
         $made = $this->draw($file, $mime);
         if (! $made && $preview) {
-            $made = $this->draw($preview, 'image/jpeg') ?? (filesize($preview) <= self::MAX_BYTES ? ['display' => file_get_contents($preview)] : null);
+            $made = $this->draw($preview, 'image/jpeg') ?? (filesize($preview) <= self::MAX_BYTES && ($clean = self::withoutExif(file_get_contents($preview))) ? ['display' => $clean] : null);
             unset($made['width'], $made['height']); // the phone's copy may be smaller than the photo
         }
 
         return array_merge($out, $made ?? []);
+    }
+
+    /** Saves a file of a photo, always private: only the signed links open it. False when it was not saved. */
+    public static function put(string $path, $contents, string $mime): bool
+    {
+        try {
+            return (bool) Storage::disk('spaces')->put($path, $contents, ['visibility' => 'private', 'ContentType' => $mime]);
+        } catch (\Throwable $e) {
+            Log::channel('stderr')->error('box photo: not stored', ['path' => $path, 'error' => $e->getMessage()]);
+
+            return false;
+        }
+    }
+
+    /** The same JPEG without what it says about where, when and with what it was taken; its colours stay. Null when it cannot be read. */
+    public static function withoutExif(string $jpeg): ?string
+    {
+        $out = substr($jpeg, 0, 2);
+        for ($at = 2; $at + 4 <= strlen($jpeg); $at += $size) {
+            if ($jpeg[$at] !== "\xFF") return null;
+            $kind = ord($jpeg[$at + 1]);
+            if ($kind === 0xDA) return $out . substr($jpeg, $at); // the picture itself
+            $size = 2 + unpack('n', $jpeg, $at + 2)[1];
+            $colours = $kind === 0xEE || ($kind === 0xE2 && substr($jpeg, $at + 4, 12) === "ICC_PROFILE\0");
+            if ($colours || ! (($kind >= 0xE1 && $kind <= 0xEF) || $kind === 0xFE)) $out .= substr($jpeg, $at, $size);
+        }
+
+        return null;
     }
 
     private function draw(string $file, string $mime): ?array

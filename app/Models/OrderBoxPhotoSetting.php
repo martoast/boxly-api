@@ -13,5 +13,5 @@ class OrderBoxPhotoSetting extends Model
 
     protected $guarded = [];
 
-    protected $casts = ['message_blocked_at' => 'datetime', 'photos_changed_at' => 'datetime', 'last_boxes' => 'array'];
+    protected $casts = ['message_blocked_at' => 'datetime', 'photos_changed_at' => 'datetime', 'last_boxes' => 'array', 'history' => 'array'];
 }

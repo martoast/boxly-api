@@ -35,6 +35,45 @@ class BoxMatch
         return $boxes;
     }
 
+    /** The order's units in one word: the same word, the same rows. */
+    private static function units(array $boxes): string
+    {
+        return substr(sha1(implode(',', array_column($boxes, 'unit'))), 0, 10);
+    }
+
+    /**
+     * What the API gives with each box and a photo that waits on a phone brings back (box_ref): which boxes the order had when it was taken.
+     * "number-boxes in the order-how many look like this one-weight-units". [number => ref]
+     */
+    public static function refs(array $boxes): array
+    {
+        return array_map(fn ($b) => implode('-', [$b['number'], count($boxes), count(array_filter($boxes, fn ($x) => self::close($b, $x))), $b['weight'] ?? '', self::units($boxes)]), $boxes);
+    }
+
+    /**
+     * The box a photo is of when it arrives after it was taken: the number may be another box by now.
+     *
+     * @param array $boxes [number => box] now
+     * @param bool $changed only without a ref: the boxes were rewritten after the photo was taken
+     * @return ?int its number now; null: a person has to say
+     */
+    public static function late(array $boxes, int $number, string $label, ?string $ref, bool $changed): ?int
+    {
+        $seen = self::fromLabel($label);
+        $here = $boxes[$number] ?? null;
+        $twins = 1;
+        if ($ref = preg_match('/^(\d+)-(\d+)-(\d+)-([\d.]*)-(\w+)$/', (string) $ref, $m) && (int) $m[1] === $number) {
+            [$total, $twins] = [(int) $m[2], (int) $m[3]];
+            if ((float) $m[4] > 0) $seen['weight'] = (float) $m[4];
+            if ($here && $m[5] === self::units($boxes) && (self::sameName($seen, $here) || self::close($seen, $here))) return $number; // nothing was rewritten
+            if ($total === 1 && count($boxes) === 1) return array_key_first($boxes); // one box before, one after
+        }
+        $like = array_keys(array_filter($boxes, fn ($b) => self::close($seen, $b)));
+        if (count($like) === 1 && $twins === 1) return $like[0];
+
+        return ! $ref && ! $changed && in_array($number, $like, true) ? $number : null; // several fit: only when nothing says they moved
+    }
+
     private static function describe(OrderBox $row): array
     {
         $name = trim(preg_replace('/\s+box$/i', '', trim((string) ($row->box_name ?: $row->box_size)))) ?: 'Caja';
@@ -90,8 +129,9 @@ class BoxMatch
     public static function follow(array $before, array $after): array
     {
         $before = array_column($before, null, 'key');
-        if (count($before) === 1 && count($after) === 1) {
-            return [array_key_first($before) => array_key_first($after)]; // one box before, one after: its photos stay on it, whatever changed
+        // one box before, one after: its photos stay on it, whatever changed. Not a box carried from another order: that one must look like it
+        if (count($before) === 1 && count($after) === 1 && reset($before)['number'] !== null) {
+            return [array_key_first($before) => array_key_first($after)];
         }
         $map = [];
         $unsure = [];

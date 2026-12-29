@@ -64,6 +64,14 @@ class BoxPhotoTest extends LiveShoppingTestCase
         Mail::fake();
         Queue::fake();
         Storage::fake('spaces');
+        if (! extension_loaded('imagick')) { // the plain test image: a JPEG is its own copy, a HEIC has none
+            $this->app->bind(BoxPhotoImages::class, fn () => new class extends BoxPhotoImages {
+                public function copies(string $file, string $mime, ?string $preview = null): array
+                {
+                    return $mime === 'image/jpeg' ? ['width' => 8, 'height' => 8, 'thumb' => file_get_contents($file), 'display' => file_get_contents($file)] : parent::copies($file, $mime, $preview);
+                }
+            });
+        }
         config(['cashier.secret' => 'sk_test_none', 'app.frontend_url' => 'https://boxly.test']);
         $names = ['price_large' => 'Large Box', 'price_medium' => 'Medium Box', 'price_small' => 'Small Box'];
         $this->app->instance('boxly.stripe', (object) [
@@ -165,7 +173,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $o = $this->order($this->customer(), ['Large@20']);
         $r = $this->send($o, ['taken_at' => '2026-12-29T16:40:00-08:00', 'note' => 'tenis', 'source' => 'pal', 'uploaded_by_name' => 'Erick T.'])->assertStatus(201)
             ->assertJsonPath('photo.box_number', 1)->assertJsonPath('photo.box_label', 'Large 66x40x38')->assertJsonPath('photo.by', 'Erick T.')->assertJsonPath('photo.taken_at', '2026-12-30T00:40:00+00:00')
-            ->assertJsonPath('photo.time_label', 'Tomada')->assertJsonPath('message', "Foto guardada: Caja 1 (Large 66x40x38) de la orden {$o->order_number}, Ana López." . (extension_loaded('imagick') ? '' : ' No se pudo hacer la copia para verla en pantalla; el original está guardado.'));
+            ->assertJsonPath('photo.time_label', 'Tomada')->assertJsonPath('message', "Foto guardada: Caja 1 (Large 66x40x38) de la orden {$o->order_number}, Ana López.");
         $p = OrderBoxPhoto::find($r->json('photo.id'));
         $this->assertSame(['name' => 'Large', 'sides' => [66, 40, 38], 'weight' => 20, 'total' => 1], $p->box);
         $this->assertSame(base64_decode(self::JPEG), Storage::disk('spaces')->get($p->path), 'the original is kept byte for byte');
@@ -766,6 +774,283 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $id = $this->postJson("/admin/orders/{$o->id}/box-photos/holds", ['reason' => 'armas', 'photo_ids' => [$p->id], 'by_name' => 'Erick por Suite'], $pal)->assertStatus(201)->assertJsonPath('hold.by', 'Erick por Suite')->json('hold.id');
         $this->assertStringContainsString('una persona', $this->patchJson("/admin/box-photos/holds/{$id}", ['resolution' => 'enviar'], $pal)->assertStatus(403)->json('message'));
         $this->assertNull(OrderBoxHold::find($id)->resolved_at);
+    }
+
+    // ---- what the review of 2026-12-29 found ------------------------------------------------------
+
+    private function sees(Order $o): array
+    {
+        return collect($this->actingAs($o->fresh()->user)->getJson("/orders/{$o->id}/box-photos")->assertOk()->json('boxes'))->mapWithKeys(fn ($b) => [$b['number'] => array_column($b['photos'], 'id')])->all();
+    }
+
+    private function hold(Order $o, OrderBoxPhoto ...$photos): int
+    {
+        return $this->actingAs($this->admin)->postJson("/admin/orders/{$o->id}/box-photos/holds", ['reason' => 'liquidos', 'note' => 'perfume', 'photo_ids' => array_column($photos, 'id')])->assertStatus(201)->json('hold.id');
+    }
+
+    private function what(OrderBoxPhoto $p): array
+    {
+        return array_column($p->fresh()->history ?? [], 'what');
+    }
+
+    public function test_a_box_in_review_is_not_shown_at_all_and_the_others_are(): void
+    {
+        $o = $this->order($this->customer(), ['Large', 'Small']);
+        [$flagged, $second, $other] = [$this->photo($o, 1), $this->photo($o, 1), $this->photo($o, 2)];
+        $id = $this->hold($o, $flagged);
+        $later = $this->photo($o, 1); // added while it is in review
+        $this->send($o, ['client_id' => $later->client_id])->assertJsonPath('photo.visible', false)->assertJsonPath('photo.main', false);
+        $this->assertSame([2 => [$other->id]], $this->sees($o));
+        $d = $this->detail($o);
+        $this->assertSame([false, false, false], array_column($d['boxes'][0]['photos'], 'visible'));
+        $this->assertTrue($d['boxes'][1]['photos'][0]['visible']);
+        $u = $this->updates();
+        $this->assertSame([[1, 'hold', null], [2, 'hold', $other->id]], array_map(fn ($x) => [$x['box_number'], $x['message_blocked'], $x['main_photo']['id'] ?? null], $u), 'said on every box; the held one without its photo');
+        $this->assertFalse($u[0]['order_complete']);
+        $r = $this->patchJson("/admin/box-photos/holds/{$id}", ['resolution' => 'retirado'])->assertOk()->assertJsonPath('others_visible', 2);
+        $this->assertStringContainsString('Las otras 2 fotos de la caja vuelven a verse', $r->json('message'));
+        $this->assertSame([1 => [$second->id, $later->id], 2 => [$other->id]], $this->sees($o), 'only what was taken out stays hidden');
+
+        // it does not say which box: none is shown
+        OrderBoxHold::whereKey($id)->update(['resolved_at' => null, 'box_number' => null]);
+        $this->assertSame([], $this->sees($o));
+        OrderBoxHold::whereKey($id)->update(['resolved_at' => now()]);
+        $id = $this->hold($o, $second);
+        $this->patchJson("/admin/box-photos/holds/{$id}", ['resolution' => 'enviar'])->assertJsonPath('others_visible', 0)->assertJsonPath('message', 'Sí se envía.');
+    }
+
+    public function test_a_late_photo_never_lands_on_the_box_that_is_left(): void
+    {
+        $o = $this->order($me = $this->customer(), ['Large@20', 'Small@6', 'Medium@12']);
+        $refs = array_column($this->detail($o)['boxes'], 'ref', 'number');
+        $this->assertSame($refs[3], $this->getJson('/admin/box-photos/day')->json('orders.0.boxes.2.ref'));
+        $this->bill($o, ['Large@20']);
+        foreach ([null, $refs[3]] as $ref) {
+            $p = $this->send($o, ['box_number' => 3, 'box_label' => 'Medium 50x40x30', 'box_ref' => $ref])->assertStatus(201)->assertJsonPath('photo.box_number', null)->assertJsonPath('photo.needs_check', true)->assertJsonPath('photo.was_box', 'estaba en Caja 3, Medium');
+            $this->assertSame(['late', 3, 'Medium 50x40x30'], [$p->json('photo.history.0.what'), $p->json('photo.history.0.from.box'), $p->json('photo.history.0.from.label')]);
+        }
+        $this->assertSame([], $this->sees($o));
+        $this->send($o, ['box_number' => 1, 'box_label' => 'Large 66x40x38', 'box_ref' => $refs[1]])->assertJsonPath('photo.box_number', 1)->assertJsonPath('photo.history', []);
+
+        // one box when it was taken and one now: the same box, whatever its size
+        $one = $this->order($me, ['Large@20']);
+        $ref = $this->detail($one)['boxes'][0]['ref'];
+        $this->bill($one, ['Small@6']);
+        $this->send($one, ['box_number' => 1, 'box_label' => 'Large 66x40x38', 'box_ref' => $ref])->assertJsonPath('photo.box_label', 'Small 42x27x32')->assertJsonPath('photo.needs_check', false);
+
+        // the order it was taken for is part of another one now
+        $into = $this->order($me, ['Large@20'], ['status' => 'paid']);
+        $gone = $this->order($me, ['Small@6']);
+        $this->actingAs($this->admin)->postJson('/admin/orders/merge', ['order_ids' => [$into->id, $gone->id]])->assertOk();
+        foreach ([['box_number' => 1, 'box_label' => 'Small 42x27x32'], ['box_number' => 1, 'box_label' => 'Large 66x40x38'], ['box_number' => 1], []] as $sent) {
+            $this->send($gone->id, $sent)->assertStatus(201)->assertJsonPath('photo.order_id', $into->id)->assertJsonPath('photo.box_number', null)->assertJsonPath('photo.needs_check', true)
+                ->assertJsonPath('photo.was_box', $sent ? 'estaba en Caja 1' . (isset($sent['box_label']) ? ', ' . explode(' ', $sent['box_label'])[0] : '') . ", de la orden {$gone->order_number}" : null);
+        }
+        $this->assertSame([], $this->sees($into));
+    }
+
+    public function test_equal_labels_that_changed_places_are_told_apart_or_asked(): void
+    {
+        $o = $this->order($this->customer(), ['Large@20', 'Large@6']);
+        $refs = array_column($this->detail($o)['boxes'], 'ref', 'number');
+        $label = ['box_number' => 1, 'box_label' => 'Large 66x40x38'];
+        $this->later(5);
+        $this->bill($o, ['Large@6', 'Large@20']);
+        $this->send($o, $label + ['box_ref' => $refs[1]])->assertJsonPath('photo.box_number', 2);
+        $this->send($o, $label + ['taken_at' => now()->subMinutes(2)->toIso8601String()])->assertJsonPath('photo.needs_check', true);
+        $this->send($o, $label + ['taken_at' => now()->subSeconds(0)->toIso8601String()])->assertJsonPath('photo.box_number', 1);
+        // really equal ones, and nothing rewritten: the number is enough
+        $two = $this->order($this->customer(), ['Large@20', 'Large@20']);
+        $ref = $this->detail($two)['boxes'][1]['ref'];
+        $this->send($two, ['box_number' => 2, 'box_label' => 'Large 66x40x38', 'box_ref' => $ref])->assertJsonPath('photo.box_number', 2)->assertJsonPath('photo.needs_check', false);
+        OrderBox::where('order_id', $two->id)->update(['length' => 90, 'weight' => 31]); // measured again, the same rows
+        $this->send($two, ['box_number' => 2, 'box_label' => 'Large 66x40x38', 'box_ref' => $ref])->assertJsonPath('photo.box_number', 2);
+        $this->bill($two, ['Large@20', 'Large@20']);
+        $this->send($two, ['box_number' => 2, 'box_label' => 'Large 66x40x38', 'box_ref' => $ref])->assertJsonPath('photo.needs_check', true);
+    }
+
+    public function test_a_late_photo_of_a_cancelled_bill_waits_for_its_box(): void
+    {
+        $o = $this->order($this->customer(), ['Large@20', 'Small@6']);
+        $ref = $this->detail($o)['boxes'][1]['ref'];
+        $early = $this->photo($o, 2);
+        $this->postJson("/admin/orders/{$o->id}/cancel-consolidation")->assertOk();
+        $late = OrderBoxPhoto::find($this->send($o, ['box_number' => 2, 'box_label' => 'Small 42x27x32', 'box_ref' => $ref])->assertJsonPath('photo.needs_check', true)->json('photo.id'));
+        $this->bill($o, ['Small@6', 'Large@20']);
+        $this->assertSame([1, 1, false], [$early->fresh()->box_number, $late->fresh()->box_number, $late->fresh()->needs_check]);
+    }
+
+    public function test_nothing_said_about_a_photo_is_overwritten_without_a_trace(): void
+    {
+        $o = $this->order($this->customer(), ['Large@20']);
+        $p = $this->photo($o, null, ['note' => 'Tenis Nike rojos, caja golpeada']);
+        $q = $this->photo($o);
+        $this->patchJson("/admin/box-photos/{$p->id}", ['note' => 'todo bien', 'by_name' => 'Mau'])->assertOk();
+        $this->patchJson("/admin/box-photos/{$p->id}", ['note' => 'todo bien'])->assertOk(); // the same: nothing to write down
+        $this->assertSame([['note', 'Mau', 'Tenis Nike rojos, caja golpeada']], array_map(fn ($h) => [$h['what'], $h['by_name'], $h['was']], $p->fresh()->history));
+        $this->bill($o, ['Small@6']);
+        $p = $p->fresh();
+        $this->assertSame(['Large', 20, 'Small 42x27x32'], [$p->box['name'], $p->box['weight'], $p->box_label], 'the box it was added in, and the one it is in');
+        $h = $p->history[1];
+        $this->assertSame(['box_changed', 'Large 66x40x38', 20, 'Small 42x27x32', 6, 'Erick'], [$h['what'], $h['from']['label'], $h['from']['weight'], $h['to']['label'], $h['to']['weight'], $h['by_name']]);
+        $this->bill($o, ['Small@6']);
+        $this->assertCount(2, $p->fresh()->history, 'billed again the same: nothing to write down');
+        $this->patchJson("/admin/box-photos/{$p->id}", ['main' => true])->assertOk();
+        $this->patchJson("/admin/box-photos/{$q->id}", ['main' => true])->assertOk();
+        $this->assertSame(['note', 'box_changed', 'main', 'main_off'], $this->what($p));
+
+        $url = "/admin/orders/{$o->id}/box-photos/settings";
+        $this->patchJson($url, ['message_blocked' => true, 'by_name' => 'Mau']);
+        $this->patchJson($url, ['message_blocked' => false]);
+        $this->assertSame([['blocked', 'Mau'], ['unblocked', 'Erick']], array_map(fn ($h) => [$h['what'], $h['by_name']], $this->detail($o)['order']['message_history']));
+    }
+
+    public function test_deleted_orders_are_found_behind_ten_live_ones_and_after_a_merge(): void
+    {
+        $me = $this->customer('Zoila Pérez');
+        $o = $this->order($me);
+        $this->photo($o);
+        for ($i = 0; $i < 10; $i++) $this->order($me);
+        $this->deleteJson("/admin/orders/{$o->id}")->assertOk();
+        $search = fn (string $q) => $this->actingAs($this->admin)->getJson('/admin/box-photos/orders?search=' . urlencode($q))->assertOk();
+        $r = $search('zoila')->assertJsonCount(11, 'orders')->assertJsonPath('more', false);
+        $this->assertSame([$o->order_number, true], [$r->json('orders.10.order_number'), $r->json('orders.10.order_deleted')]);
+        $this->order($me);
+        $search('zoila')->assertJsonCount(11, 'orders')->assertJsonPath('more', true);
+
+        $a = $this->order($me, ['Large'], ['status' => 'paid']);
+        $b = $this->order($me, ['Small']);
+        $p = $this->photo($b);
+        $this->postJson('/admin/orders/merge', ['order_ids' => [$a->id, $b->id]])->assertOk();
+        $this->deleteJson("/admin/orders/{$a->id}")->assertOk();
+        $search($b->order_number)->assertJsonCount(1, 'orders')->assertJsonPath('orders.0.order_id', $a->id)->assertJsonPath('orders.0.order_deleted', true);
+        $this->assertSame($p->id, $this->detail($b->id)['unassigned'][0]['id']);
+    }
+
+    public function test_the_hold_goes_where_its_photo_goes(): void
+    {
+        [$a, $b] = [$this->order($this->customer('A'), ['Large', 'Small']), $this->order($this->customer('B'))];
+        $p = $this->photo($a, 1);
+        $fine = $this->photo($b);
+        $h = $this->hold($a, $p);
+        $this->patchJson("/admin/box-photos/{$p->id}", ['order_id' => $b->id])->assertOk()->assertJsonPath('photo.on_hold', true);
+        $d = $this->detail($b);
+        $this->assertSame([$h, null], [$d['boxes'][0]['hold']['id'], $d['order']['notify_at']]);
+        $this->assertSame(['hold'], array_column($this->updates(), 'message_blocked'));
+        $this->assertSame([], $this->detail($a)['holds'], 'the wrong order is free again');
+        $this->assertSame([], $this->sees($b));
+
+        // two photos in it and one goes: each place keeps its own
+        $q = $this->photo($a, 1);
+        $r = $this->photo($a, 1);
+        $two = $this->hold($a, $q, $r);
+        $this->patchJson("/admin/box-photos/{$r->id}", ['box_number' => 2])->assertOk();
+        $new = OrderBoxHold::where('from_hold_id', $two)->first();
+        $this->assertSame([[$q->id], [$r->id], 2, 'perfume', 'pending', $new->id], [OrderBoxHold::find($two)->photo_ids, $new->photo_ids, $new->box_number, $new->note, $new->fresh()->email_status, $r->fresh()->hold_id]);
+        $this->assertSame([], $this->sees($a));
+
+        // in two holds of two orders: seen only when both are decided
+        $again = $this->hold($b, $p);
+        OrderBoxHold::whereKey($h)->update(['order_id' => $a->id]); // as left by the first version
+        $this->actingAs($this->admin)->patchJson("/admin/box-photos/holds/{$h}", ['resolution' => 'enviar'])->assertOk();
+        $this->assertSame([$again, []], [$p->fresh()->hold_id, $this->sees($b)]);
+        $this->actingAs($this->admin)->patchJson("/admin/box-photos/holds/{$again}", ['resolution' => 'enviar'])->assertOk();
+        $this->assertSame([1 => [$p->id, $fine->id]], $this->sees($b));
+    }
+
+    public function test_saved_but_the_answer_was_lost_keeps_the_file(): void
+    {
+        $o = $this->order($this->customer());
+        $n = 0;
+        \Illuminate\Support\Facades\Event::listen(\Illuminate\Database\Events\TransactionCommitted::class, function () use (&$n) { if ($n++ === 0) throw new \RuntimeException('server has gone away'); });
+        $this->send($o, ['client_id' => 'lost'])->assertStatus(500);
+        $p = OrderBoxPhoto::first();
+        Storage::disk('spaces')->assertExists($p->path);
+        $this->send($o, ['client_id' => 'lost'])->assertStatus(200)->assertJsonPath('photo.id', $p->id);
+        // the original is not there after all: the phone still has it
+        Storage::disk('spaces')->delete([$p->path, $p->display_path]);
+        $this->send($o, ['client_id' => 'lost'])->assertStatus(200);
+        Storage::disk('spaces')->assertExists($p->path);
+        $this->assertNull($p->fresh()->display_path);
+    }
+
+    public function test_the_customer_never_gets_the_original_and_its_copy_is_made_later(): void
+    {
+        $o = $this->order($this->customer());
+        $works = $this->app->getBindings()[BoxPhotoImages::class] ?? null;
+        $none = new class extends BoxPhotoImages { public function copies(string $f, string $m, ?string $p = null): array { return ['width' => 1, 'height' => 1, 'display' => null, 'thumb' => null]; } };
+        $this->app->bind(BoxPhotoImages::class, fn () => $none);
+        $p = OrderBoxPhoto::find($this->send($o)->assertStatus(201)->assertJsonPath('photo.preview_missing', true)->json('photo.id'));
+        $this->assertSame([], $this->sees($o));
+        $this->assertSame([null, 'no_preview'], [$this->updates()[0]['main_photo'], $this->updates()[0]['message_blocked']]);
+        $this->later(10);
+        $this->artisan('boxly:box-photo-copies')->assertSuccessful();
+        $this->assertSame(1, $p->fresh()->copies_tried);
+        $works ? $this->app->bind(BoxPhotoImages::class, $works['concrete']) : $this->app->offsetUnset(BoxPhotoImages::class);
+        $this->artisan('boxly:box-photo-copies')->assertSuccessful();
+        $this->assertSame([1 => [$p->id]], $this->sees($o));
+        $this->assertStringContainsString('/photo.jpg', $this->updates()[0]['main_photo']['jpeg_url']);
+        $this->assertSame(now()->toIso8601String(), $this->updates()[0]['last_photo_at'], 'the 30 minutes start now');
+        $this->assertFalse(\App\Console\Commands\BoxPhotoCopiesCommand::waiting());
+    }
+
+    public function test_the_phones_own_copy_is_kept_without_its_place(): void
+    {
+        $jpg = base64_decode(self::JPEG);
+        $part = fn (string $kind, string $x) => "\xFF{$kind}" . pack('n', strlen($x) + 2) . $x;
+        $with = substr($jpg, 0, 2) . $part("\xE1", "Exif\0\0GPS-32.5149") . $part("\xE2", "ICC_PROFILE\0P3") . $part("\xE2", 'MPF GPS') . $part("\xFE", 'GPS') . substr($jpg, 2);
+        $this->assertSame(substr($jpg, 0, 2) . $part("\xE2", "ICC_PROFILE\0P3") . substr($jpg, 2), BoxPhotoImages::withoutExif($with));
+        $this->assertNull(BoxPhotoImages::withoutExif("\xFF\xD8\xFF\xE1\0\x05abc"));
+    }
+
+    public function test_the_merged_orders_only_box_is_not_the_new_only_box(): void
+    {
+        $me = $this->customer();
+        $bill = fn (array $box) => $this->actingAs($this->admin)->postJson('/admin/box-prep/bill', ['customer_id' => $me->id, 'expect' => ['name' => $me->name], 'ship_date' => '2026-12-30', 'idempotency_key' => 'k' . ++$this->n, 'payment_method' => 'manual_transfer', 'boxes' => [$box]])->assertOk();
+        $a = $this->order($me, [], ['status' => 'packages_complete', 'created_at' => now()->subDay()]);
+        $b = $this->order($me, ['Large@20'], ['status' => 'packages_complete']);
+        [$mine, $came] = [$this->photo($a), $this->photo($b)];
+        $bill(['stripe_price_id' => 'price_small', 'length' => 42, 'width' => 27, 'height' => 32, 'weight' => 6]);
+        $this->assertSame([$a->id, null, true], [$came->fresh()->order_id, $came->fresh()->box_number, $came->fresh()->needs_check]);
+        $this->assertSame([1 => [$mine->id]], $this->sees($a));
+    }
+
+    public function test_taking_the_empty_box_away_starts_the_30_minutes(): void
+    {
+        $o = $this->order($this->customer(), ['Large@20', 'Small@6']);
+        $this->photo($o, 1);
+        $this->later(60 * 24);
+        $row = OrderBox::orderBy('id')->first();
+        $this->putJson("/admin/management/orders/{$o->id}", ['boxes' => [['id' => $row->id, 'stripe_price_id' => $row->stripe_price_id, 'quantity' => 1]]])->assertOk();
+        $this->assertSame(now()->addMinutes(30)->toIso8601String(), $this->detail($o)['order']['notify_at']);
+        $this->assertCount(1, $this->updates(now()->subHours(6)->toIso8601String()));
+    }
+
+    public function test_an_order_given_to_another_customer_says_so_on_its_photos(): void
+    {
+        $o = $this->order($this->customer('Ana'));
+        $p = $this->photo($o);
+        $h = $this->hold($o, $p);
+        $beto = $this->customer('Beto');
+        $this->later(120);
+        $this->putJson("/admin/management/orders/{$o->id}", ['user_id' => $beto->id])->assertOk();
+        $line = collect($p->fresh()->history)->last();
+        $this->assertSame(['owner_changed', 'Ana', 'Beto', 'Erick', 'Beto', 'Beto'], [$line['what'], $line['from']['customer'], $line['to']['customer'], $line['by_name'], $p->fresh()->customer_name, OrderBoxHold::find($h)->customer_name]);
+        $this->assertSame(now()->toIso8601String(), $this->detail($o)['order']['last_photo_at']);
+    }
+
+    public function test_who_took_it_does_not_change_with_the_account_and_a_double_is_said(): void
+    {
+        $o = $this->order($this->customer(), ['Large', 'Small']);
+        $mau = $this->staff('warehouse');
+        $first = $this->send($o, ['box_number' => 1], $mau, 'employee')->assertStatus(201)->assertJsonPath('photo.duplicate_of', null)->json('photo.id');
+        User::whereKey($mau->id)->update(['name' => 'Otro']);
+        $this->assertSame('Mau', $this->detail($o)['boxes'][0]['photos'][0]['by']);
+        User::whereKey($mau->id)->delete();
+        $this->assertSame('Mau', $this->detail($o)['boxes'][0]['photos'][0]['by']);
+        $r = $this->send($o, ['box_number' => 2, 'uploaded_by_name' => 'Erick por Suite'])->assertStatus(201)->assertJsonPath('photo.duplicate_of', $first)->assertJsonPath('photo.by', 'Erick por Suite')->assertJsonPath('photo.account', 'Erick');
+        $this->assertStringContainsString('esta misma foto ya está en Caja 1', $r->json('message'));
+        $this->assertSame(2, OrderBoxPhoto::count());
     }
 
     // ---- "no se puede enviar" -----------------------------------------------------------------------

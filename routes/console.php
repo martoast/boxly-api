@@ -85,3 +85,6 @@ Schedule::call($inProcess('boxly:mailbox-alerts'))->name('boxly:mailbox-alerts')
 
 // A box marked "puede que no se pueda enviar" (Alex 2026-12-29): one mail to the team, within a minute, tried again when it fails
 Schedule::call($inProcess('boxly:box-hold-mails'))->name('boxly:box-hold-mails')->everyMinute()->withoutOverlapping()->when(fn () => \App\Console\Commands\BoxHoldMailsCommand::waiting());
+
+// Box photos whose JPEG could not be made or stored: made again from the original (the customer never gets the original)
+Schedule::call($inProcess('boxly:box-photo-copies'))->name('boxly:box-photo-copies')->everyTenMinutes()->withoutOverlapping()->when(fn () => \App\Console\Commands\BoxPhotoCopiesCommand::waiting());

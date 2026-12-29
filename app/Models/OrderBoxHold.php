@@ -29,6 +29,7 @@ class OrderBoxHold extends Model
         'order_id'         => 'integer',
         'box_number'       => 'integer',
         'photo_ids'        => 'array',
+        'from_hold_id'     => 'integer',
         'was_box'          => 'array',
         'resolved_at'      => 'datetime',
         'email_claimed_at' => 'datetime',

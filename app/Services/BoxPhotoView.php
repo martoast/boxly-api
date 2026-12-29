@@ -43,11 +43,19 @@ class BoxPhotoView
     private function assemble(?Order $order, array $boxes, Collection $photos, Collection $told, Collection $holds, ?OrderBoxPhotoSetting $settings): array
     {
         $live = $photos->reject->trashed()->sortBy(fn ($p) => [($p->taken_at ?? $p->created_at)->getTimestamp(), $p->id])->values();
+        $open = $holds->whereNull('resolved_at');
+        $anyBox = $open->contains(fn ($h) => ! isset($boxes[$h->box_number ?? 0])); // it does not say which box: none is shown
+        $refs = $order ? BoxMatch::refs($boxes) : [];
         foreach ($boxes as $number => &$b) {
+            $b['ref'] = $refs[$number] ?? null;
+            $b['id'] = isset($b['unit']) ? (int) $b['unit'] : null; // its order_boxes row, only until the next bill
             $b['photos'] = $live->where('box_number', $number)->values();
-            $b['visible'] = $b['photos']->filter(fn ($p) => $this->canSee($p))->values();
+            $could = $b['photos']->filter(fn ($p) => $this->canSee($p))->values();
+            // a box in review is not shown at all: another photo of it may show the same thing
+            $b['held'] = $anyBox || $open->contains('box_number', $number);
+            $b['visible'] = $b['held'] ? collect() : $could;
             // the message needs a JPEG it can carry
-            $b['main'] = $b['visible']->first(fn ($p) => $p->is_main && $this->jpegPath($p)) ?? $b['visible']->first(fn ($p) => $this->jpegPath($p));
+            $b['main'] = $could->first(fn ($p) => $p->is_main && $this->jpegPath($p)) ?? $could->first(fn ($p) => $this->jpegPath($p));
             // told to somebody else (the order was given to another customer since): not told
             $b['told'] = $told->first(fn ($t) => $t->box_number === $number && (! $order || ! $t->customer_id || $t->customer_id === $order->user_id));
             $b['hold'] = $holds->first(fn ($h) => $h->box_number === $number && ! $h->resolved_at);
@@ -58,10 +66,16 @@ class BoxPhotoView
             'holds' => $holds, 'settings' => $settings, 'complete' => $boxes && collect($boxes)->every(fn ($b) => $b['visible']->isNotEmpty())];
     }
 
-    /** The customer may see this photo (once in a box of their order): never a deleted, hidden, held or doubtful one. */
+    /** The customer may see this photo (once in a box of their order that is not in review): never a deleted, hidden, held or doubtful one. */
     public function canSee(OrderBoxPhoto $p): bool
     {
         return ! $p->trashed() && ! $p->hidden_at && ! $p->hold_id && ! $p->needs_check && $p->box_number !== null;
+    }
+
+    /** For one photo on its own; a whole order is read once in assemble(). */
+    private function boxInReview(OrderBoxPhoto $p): bool
+    {
+        return OrderBoxHold::where('order_id', $p->order_id)->whereNull('resolved_at')->where(fn ($q) => $q->whereNull('box_number')->orWhere('box_number', $p->box_number))->exists();
     }
 
     /** Why the customer's message must not go out now, or null: off | cancelled | hold | staff. */
@@ -101,7 +115,7 @@ class BoxPhotoView
     public function card(array $o): array
     {
         return $this->line($o) + [
-            'boxes' => array_values(array_map(fn ($b) => ['number' => $b['number'], 'label' => $b['label'], 'photos' => $b['photos']->count(), 'visible' => $b['visible']->count(),
+            'boxes' => array_values(array_map(fn ($b) => ['number' => $b['number'], 'label' => $b['label'], 'ref' => $b['ref'], 'box_id' => $b['id'], 'photos' => $b['photos']->count(), 'visible' => $b['visible']->count(),
                 'thumb' => ($p = $b['main'] ?? $b['photos']->first()) ? $this->thumb($p) : null, 'told_at' => $b['told']?->sent_at->toIso8601String(), 'hold' => $b['hold'] ? $this->hold($b['hold']) : null], $o['boxes'])),
             'unassigned' => $o['unassigned']->count(),
             'unassigned_thumb' => ($p = $o['unassigned']->last()) ? $this->thumb($p) : null,
@@ -114,9 +128,9 @@ class BoxPhotoView
     public function detail(array $o, bool $withDeleted = false): array
     {
         return [
-            'order' => $o['order'] ? $this->line($o) : null,
-            'boxes' => array_values(array_map(fn ($b) => ['number' => $b['number'], 'label' => $b['label'], 'told_at' => $b['told']?->sent_at->toIso8601String(), 'told_photo_id' => $b['told']?->photo_id,
-                'hold' => $b['hold'] ? $this->hold($b['hold']) : null, 'photos' => $b['photos']->map(fn ($p) => $this->photo($p, $b['main']?->id === $p->id))], $o['boxes'])),
+            'order' => $o['order'] ? $this->line($o) + ['message_history' => $o['settings']?->history ?? []] : null,
+            'boxes' => array_values(array_map(fn ($b) => ['number' => $b['number'], 'label' => $b['label'], 'ref' => $b['ref'], 'box_id' => $b['id'], 'told_at' => $b['told']?->sent_at->toIso8601String(), 'told_photo_id' => $b['told']?->photo_id,
+                'hold' => $b['hold'] ? $this->hold($b['hold']) : null, 'photos' => $b['photos']->map(fn ($p) => ($b['held'] ? ['visible' => false] : []) + $this->photo($p, $b['main']?->id === $p->id))], $o['boxes'])),
             'unassigned' => $o['unassigned']->map(fn ($p) => $this->photo($p)),
             'deleted' => $o['deleted']->count(),
             'holds' => $o['holds']->map(fn ($h) => $this->hold($h))->values(),
@@ -164,8 +178,8 @@ class BoxPhotoView
             'url' => $shows ? $this->url($shows) : null, 'thumb_url' => $this->thumb($p), 'original_url' => $this->url($p->path),
             'preview_missing' => $jpeg === null, 'mime' => $p->mime, 'size' => $p->size, 'width' => $p->width, 'height' => $p->height,
             'taken_at' => $p->taken_at?->toIso8601String(), 'created_at' => $p->created_at->toIso8601String(), 'time_label' => $p->taken_at ? 'Tomada' : 'Recibida',
-            'by' => $p->who(), 'source' => $p->source, 'note' => $p->note,
-            'main' => $main ?? $p->is_main, 'hidden' => (bool) $p->hidden_at, 'on_hold' => (bool) $p->hold_id, 'visible' => $this->canSee($p),
+            'by' => $p->who(), 'account' => $p->uploaded_by_account, 'source' => $p->source, 'note' => $p->note,
+            'main' => (bool) ($main ?? $p->is_main), 'hidden' => (bool) $p->hidden_at, 'on_hold' => (bool) $p->hold_id, 'visible' => $this->canSee($p) && ($main !== null || ! $this->boxInReview($p)),
             'needs_check' => $p->needs_check, 'was_box' => $p->wasBoxWords() ? 'estaba en ' . $p->wasBoxWords() : null,
             'deleted' => $p->trashed(), 'deleted_at' => $p->deleted_at?->toIso8601String(), 'history' => $p->history ?? [],
         ];
@@ -175,7 +189,7 @@ class BoxPhotoView
     {
         return [
             'id' => $h->id, 'order_id' => $h->order_id, 'box_number' => $h->box_number, 'box_label' => $h->box_label, 'was_box' => $h->wasBoxWords(), 'title' => 'Revisar: puede que no se pueda enviar',
-            'reason' => $h->reason, 'reason_text' => OrderBoxHold::REASONS[$h->reason] ?? $h->reason, 'note' => $h->note, 'photo_ids' => $h->photo_ids, 'by' => $h->created_by_name, 'created_at' => $h->created_at->toIso8601String(),
+            'reason' => $h->reason, 'reason_text' => OrderBoxHold::REASONS[$h->reason] ?? $h->reason, 'note' => $h->note, 'photo_ids' => $h->photo_ids, 'from_hold_id' => $h->from_hold_id, 'by' => $h->created_by_name, 'created_at' => $h->created_at->toIso8601String(),
             'resolved_at' => $h->resolved_at?->toIso8601String(), 'resolved_by' => $h->resolved_by_name, 'resolution' => $h->resolution, 'resolution_text' => OrderBoxHold::RESOLUTIONS[$h->resolution] ?? null, 'resolution_note' => $h->resolution_note,
         ];
     }
@@ -199,20 +213,22 @@ class BoxPhotoView
         $u = $o['order']->user;
         $out = [];
         foreach ($o['boxes'] as $b) {
-            if ($b['visible']->isEmpty()) {
+            // a box in review comes too, without its photo: the hold is said on every box of the order
+            if ($b['visible']->isEmpty() && ! ($b['held'] && $b['photos']->isNotEmpty())) {
                 continue;
             }
+            $main = $b['held'] ? null : $b['main'];
             $out[] = [
                 'customer' => ['id' => $o['order']->user_id, 'name' => $u?->name, 'phone' => $u?->phone, 'email' => $u?->email],
                 'order_id' => $o['order']->id, 'order_number' => $o['order']->order_number, 'order_url' => rtrim(config('app.frontend_url'), '/') . "/app/orders/{$o['order']->id}",
                 'ship_date' => $o['order']->planned_ship_date?->toDateString(),
                 'box_number' => $b['number'], 'boxes_total' => count($o['boxes']), 'box_label' => $b['label'],
-                'main_photo' => $b['main'] ? ['id' => $b['main']->id, 'jpeg_url' => $this->url($this->jpegPath($b['main']), now()->addHours(config('box_photos.message_url_hours')))] : null,
+                'main_photo' => $main ? ['id' => $main->id, 'jpeg_url' => $this->url($this->jpegPath($main), now()->addHours(config('box_photos.message_url_hours')))] : null,
                 'photo_count' => $b['visible']->count(),
                 'last_photo_at' => $o['settings']?->photos_changed_at?->toIso8601String(),
                 'order_complete' => $o['complete'],
                 'told_at' => $b['told']?->sent_at->toIso8601String(),
-                'message_blocked' => $this->blocked($o) ?? ($b['main'] ? null : 'no_preview'),
+                'message_blocked' => $this->blocked($o) ?? ($main ? null : 'no_preview'),
             ];
         }
 
@@ -221,10 +237,10 @@ class BoxPhotoView
 
     // ---- files ------------------------------------------------------------------------------------
 
-    /** The JPEG a customer (and WhatsApp) can get: the copy, or the original when it is one and small enough. Null: there is none. */
+    /** The JPEG a customer (and WhatsApp) can get: the copy, never the original (it says where it was taken). Null: not made yet (boxly:box-photo-copies). */
     private function jpegPath(OrderBoxPhoto $p): ?string
     {
-        return $p->display_path ?? ($p->mime === 'image/jpeg' && $p->size <= BoxPhotoImages::MAX_BYTES ? $p->path : null);
+        return $p->display_path;
     }
 
     private function thumb(OrderBoxPhoto $p): ?string

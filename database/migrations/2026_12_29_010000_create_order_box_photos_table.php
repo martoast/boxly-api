@@ -32,7 +32,7 @@ return new class extends Migration
             $table->id();
             $box($table);
             $table->string('kind', 10)->default('photo');      // photos only for now; video later
-            $table->json('box')->nullable();                   // the box when added: {name, sides, weight, total: boxes in the order}
+            $table->json('box')->nullable();                   // the box WHEN ADDED: {name, sides, weight, total: boxes in the order}. Never rewritten
             $table->boolean('needs_check')->default(false);    // its box changed and a person has to say which one it is in
             $table->string('path');                            // the original, untouched
             $table->string('display_path')->nullable();        // a JPEG every browser and WhatsApp can show, without the place it was taken
@@ -47,7 +47,9 @@ return new class extends Migration
             $table->string('note', 500)->nullable();
             $table->string('source', 10)->default('app');      // app | pal | admin
             $table->unsignedBigInteger('uploaded_by')->nullable();
-            $table->string('uploaded_by_name')->nullable();
+            $table->string('uploaded_by_name')->nullable();    // who took it, when the key is shared (Suite says it)
+            $table->string('uploaded_by_account')->nullable(); // the signed-in account's name that day: accounts are renamed and deleted
+            $table->unsignedTinyInteger('copies_tried')->default(0); // times its JPEG could not be made (boxly:box-photo-copies tries again)
             $table->boolean('is_main')->default(false);        // "Foto principal": the one the customer's message carries
             $table->dateTime('hidden_at')->nullable();         // hidden from the customer
             $table->string('hidden_why', 20)->nullable();      // staff | hold (waiting for its hold) | devolver | retirado | otro (its hold's end)
@@ -67,6 +69,7 @@ return new class extends Migration
             $table->string('message_blocked_by_name')->nullable();
             $table->dateTime('photos_changed_at')->nullable()->index();
             $table->json('last_boxes')->nullable();
+            $table->json('history')->nullable();               // every "no avisar" on and off: when and who
             $table->timestamps();
         });
 
@@ -89,6 +92,7 @@ return new class extends Migration
             $table->string('reason', 20);
             $table->string('note', 1000)->nullable();
             $table->json('photo_ids');
+            $table->unsignedBigInteger('from_hold_id')->nullable(); // one of that hold's photos was moved here and the others stayed
             $table->unsignedBigInteger('created_by')->nullable();
             $table->string('created_by_name')->nullable();
             $table->dateTime('resolved_at')->nullable();
