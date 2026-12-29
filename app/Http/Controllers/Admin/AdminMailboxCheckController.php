@@ -230,6 +230,47 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
         return response()->json(['created' => $saved['created'], 'updated' => $saved['updated']]);
     }
 
+    /**
+     * Suite posts the PO box's emailed Square receipts here (Alex 2026-12-28: "its 42 packages because its 1$ flat fee per package").
+     * package_fee_cents is the "Pkg Fee" line alone, never the total (rent and supplies are other lines). Each receipt is one visit;
+     * repeating one never doubles it, and what a person wrote on it stays. A visit someone already registered by hand is the same one
+     * when it is within 3 h, or within 18 h with the same count: the receipt's time and count replace what was typed.
+     */
+    public function ingestReceipts(Request $request)
+    {
+        $data = $request->validate([
+            'receipts'                     => 'required|array|min:1|max:500',
+            'receipts.*.receipt_id'        => 'required|string|max:100',
+            'receipts.*.paid_at'           => 'required|date|before_or_equal:+10 minutes',
+            'receipts.*.package_fee_cents' => 'required|integer|min:0|max:500000',
+            'receipts.*.total_cents'       => 'nullable|integer|min:0|max:100000000',
+            'receipts.*.currency'          => 'nullable|in:USD',
+        ]);
+        $done = ['created' => 0, 'updated' => 0, 'unchanged' => 0, 'skipped' => 0];
+        \Illuminate\Support\Facades\DB::transaction(function () use ($data, &$done) {
+            foreach ($data['receipts'] as $r) {
+                $fee = (int) $r['package_fee_cents'];
+                $id = 'square:' . $r['receipt_id']; // Square's ids are case sensitive; the column may not be
+                $id .= '#' . substr(md5($r['receipt_id']), 0, 6);
+                $at = Carbon::parse($r['paid_at'])->utc();
+                $pickup = MailboxPickup::where('external_id', $id)->first();
+                if (! $pickup && $fee === 0) { $done['skipped']++; continue; } // a receipt for something else (the box's rent)
+                $count = $fee % 100 === 0 ? intdiv($fee, 100) : null; // not whole dollars: keep the amount, a person looks
+                $pickup ??= MailboxPickup::where('source', 'manual')->whereNull('external_id')
+                    ->whereBetween('picked_up_at', [$at->copy()->subHours(18), $at->copy()->addHours(18)])->get()
+                    ->filter(fn ($p) => abs($p->picked_up_at->diffInMinutes($at)) <= 180 || ($count !== null && $p->charged_count === $count))
+                    ->sortBy(fn ($p) => abs($p->picked_up_at->diffInMinutes($at)))->first();
+                $new = ! $pickup;
+                $pickup ??= new MailboxPickup();
+                $pickup->fill(['external_id' => $id, 'source' => 'receipt', 'picked_up_at' => $at, 'charged_count' => $count, 'charged_amount_cents' => $fee, 'currency' => 'USD']);
+                $done[$new ? 'created' : ($pickup->isDirty() ? 'updated' : 'unchanged')]++;
+                $pickup->save();
+            }
+        });
+
+        return response()->json($done);
+    }
+
     /** Of the numbers Suite picked out without the words: 12, 15 or 20 bare digits may be anything, and an unknown format too. */
     private function sureNumbers(array $candidates): array
     {

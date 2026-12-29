@@ -180,6 +180,8 @@ Route::middleware(['auth:sanctum', 'arrivals.reader'])->get('/label-scans/arriva
 
 // PO BOX NOTICES (Suite, 2026-12-28): its own token ability ('mailbox:ingest') or an admin; outside the group below for the same reason.
 Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/notices/ingest', [AdminMailboxCheckController::class, 'ingest']);
+// …and the PO box's emailed Square receipts (its flat $1 per package IS the count).
+Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/receipts/ingest', [AdminMailboxCheckController::class, 'ingestReceipts']);
 
 // Every route below takes a full token or a session only (a limited token is refused: FullAccessToken).
 Route::middleware(['auth:sanctum', 'full.token'])->group(function () {

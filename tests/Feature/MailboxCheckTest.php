@@ -509,4 +509,45 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $this->assertLessThan(2000, $ms);
         fwrite(STDERR, sprintf("\n[mailbox] 3000 scans + 3000 notices: %d ms\n", $ms));
     }
+
+    // ---- receipts ----------------------------------------------------------------------------
+
+    private function receipts(array $rows)
+    {
+        return $this->actingAs($this->admin)->postJson('/admin/mailbox-check/receipts/ingest', ['receipts' => array_map(
+            fn ($r) => ['receipt_id' => $r[0], 'paid_at' => $r[1], 'package_fee_cents' => $r[2], 'total_cents' => $r[3] ?? $r[2], 'currency' => 'USD'], $rows)]);
+    }
+
+    public function test_a_receipt_is_the_charged_count_of_its_pickup(): void
+    {
+        $this->notice('2027-03-02 10:00:00', null);
+        foreach ([0, 1, 2] as $i) $this->scan("2027-03-02 23:2{$i}:00", $this->ups($i + 1));
+        $this->receipts([['aB1', '2027-03-02T23:28:00Z', 500, 2500]])->assertOk()->assertJson(['created' => 1]); // rent on the same receipt: not packages
+        $c = $this->actingAs($this->admin)->getJson('/admin/mailbox-check')->json('chapters.0');
+        $this->assertSame([5, 3, 'red', 'receipt'], [$c['counts']['charged'], $c['counts']['scanned'], $c['level'], $c['pickups'][0]['source']]);
+
+        $this->receipts([['aB1', '2027-03-02T23:28:00Z', 500]])->assertJson(['created' => 0, 'unchanged' => 1]);
+        $this->receipts([['Ab1', '2027-03-04T23:28:00Z', 700]])->assertJson(['created' => 1]); // another receipt, not the same id in other case
+        $this->assertSame(2, MailboxPickup::count());
+    }
+
+    public function test_a_receipt_joins_the_visit_typed_by_hand_and_keeps_what_a_person_wrote(): void
+    {
+        $near = MailboxPickup::create(['picked_up_at' => '2027-03-02 22:00:00', 'charged_count' => 40, 'note' => 'two bags', 'gap_settled' => 2, 'gap_note' => 'envelopes']);
+        $far = MailboxPickup::create(['picked_up_at' => '2027-03-10 08:00:00', 'charged_count' => 12]);
+        $other = MailboxPickup::create(['picked_up_at' => '2027-03-20 08:00:00', 'charged_count' => 9]);
+        $this->receipts([['r1', '2027-03-02T23:28:00Z', 4200], ['r2', '2027-03-10T23:00:00Z', 1200], ['r3', '2027-03-20T23:00:00Z', 1100]])->assertJson(['created' => 1, 'updated' => 2]);
+        $this->assertSame([42, 'two bags', 2, 'receipt'], [$near->refresh()->charged_count, $near->note, $near->gap_settled, $near->source]);
+        $this->assertSame('receipt', $far->refresh()->source);
+        $this->assertSame('manual', $other->refresh()->source, 'another count, 15 h apart: another visit');
+    }
+
+    public function test_receipts_without_packages_or_with_cents_and_who_may_send_them(): void
+    {
+        $this->receipts([['rent', '2027-03-02T23:28:00Z', 0, 3000], ['odd', '2027-03-03T23:28:00Z', 450]])->assertJson(['created' => 1, 'skipped' => 1]);
+        $this->assertNull(MailboxPickup::first()->charged_count);
+        $this->receipts([['ok', '2027-03-02T23:28:00Z', 100], ['bad', 'nonsense', 100]])->assertStatus(422);
+        $this->assertSame(1, MailboxPickup::count(), 'all or nothing');
+        $this->actingAs($this->employee('san_diego'))->postJson('/admin/mailbox-check/receipts/ingest', ['receipts' => []])->assertStatus(403);
+    }
 }
