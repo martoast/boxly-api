@@ -27,6 +27,9 @@ class MailboxReconciler
     const RECENT_UNREGISTERED = self::PICKUP_BEFORE; // no pickup registered: the visit was some time before the first scan
     const SCANNING = 1800;                // the last scan is this recent: San Diego is still at it, nothing is missing yet
     const TO_SCAN = self::DAY;            // a pickup may wait this long to be scanned before it counts as a difference
+    const LATE_SCAN = 3 * self::DAY;      // nobody scanned what a receipt charged: scans up to this long after it, without a pickup of their own, are its
+    const RECEIPT_WAIT = self::DAY;       // the receipt is emailed: it may take this long after the last scan before it counts as lost
+    const RED = ['missing', 'charged_gap'];
     const FLAG_DAYS = 60;
     // A match reaches 45 days, and the row it competes with 45 more: that much is loaded around what is shown.
     const MARGIN = 2 * self::MATCH_WINDOW;
@@ -38,16 +41,18 @@ class MailboxReconciler
      * @param array $pickups     [{id, at, charged_count, charged_amount_cents, note, source, currency?, gap_settled?, gap_note?}]
      * @param array $resolutions [{id, notice_id, label_scan_id, reason, note, by, at}]
      * @param int|null $firstNotice when the first notice of all arrived (default: the first one given)
+     * @param int|null $firstReceipt the first emailed receipt (default: the first one given): from there on a pickup without one is not right
      * @param bool $nearMisses also offer pairs that differ in exactly one character (config mailbox.near_matches)
-     * @return array{chapters: array, open: array} chapters oldest first; each is a Chapter of the API plus 'rows' and 'cutoff'
+     * @return array{chapters: array, open: array} chapters oldest first; each is a Chapter of the API plus 'rows', 'cutoff' and 'scan_ids'
      */
-    public static function reconcile(array $scans, array $notices, array $pickups, array $resolutions, int $now, ?int $firstNotice = null, bool $nearMisses = false): array
+    public static function reconcile(array $scans, array $notices, array $pickups, array $resolutions, int $now, ?int $firstNotice = null, bool $nearMisses = false, ?int $firstReceipt = null): array
     {
         $byTime = fn ($a, $b) => [$a['at'], $a['id']] <=> [$b['at'], $b['id']];
         usort($scans, $byTime);
         usort($notices, $byTime);
         usort($pickups, $byTime);
         $firstNotice ??= $notices[0]['at'] ?? null;
+        $firstReceipt ??= array_values(array_filter($pickups, fn ($p) => $p['source'] === 'receipt'))[0]['at'] ?? null;
 
         $resolved = ['n' => [], 'c' => []];
         foreach ($resolutions as $r) {
@@ -129,28 +134,76 @@ class MailboxReconciler
             }
 
             $counts = self::counts($rows, $ch, $resolved);
+            // one notice more than was charged, and all that was charged is here: announced while paying. It comes in the next one, or is missing then
+            if ($counts['missing'] === 1 && ! $laterPickupDone && $counts['charged'] === $counts['scanned'] && $counts['announced'] - $counts['scanned'] === 1) {
+                foreach ($rows as &$row) {
+                    if ($row['status'] === 'missing') $row['status'] = 'recent';
+                }
+                unset($row);
+                $counts = self::counts($rows, $ch, $resolved);
+            }
+            $lastScan = $ch['scans'] ? $scans[end($ch['scans'])]['at'] : null;
+            $wantsReceipt = $counts['charged'] === null && $firstReceipt !== null && $ch['cutoff'] >= $firstReceipt;
+            $receipt = ! $wantsReceipt ? null : ($now - ($lastScan ?? $ch['cutoff']) < self::RECEIPT_WAIT ? 'awaiting_receipt' : 'no_receipt');
+            $reasons = $pending ? [] : self::reasons($counts, $rows, $totalsOnly, $toScan, $receipt);
+            if ($noData) $reasons = array_values(array_intersect($reasons, self::RED));
             $out[$c] = [
                 'key'           => $ch['key'],
                 'state'         => $isOpen ? 'open' : ($toScan || $scanning ? 'to_scan' : 'closed'),
-                'level'         => $pending ? 'pending' : self::level($counts, $rows, $noData, $totalsOnly, $toScan),
+                'level'         => match (true) {
+                    $pending => 'pending',
+                    (bool) array_intersect($reasons, self::RED) => 'red',
+                    $noData => 'no_data',
+                    in_array('awaiting_receipt', $reasons, true) => 'pending',
+                    default => $reasons ? 'amber' : 'ok',
+                },
+                'reasons'       => $reasons, // why it is not ok, the worst first
                 'mode'          => $totalsOnly || ($noData && ! $counts['missing']) ? 'counts' : 'tracking',
                 'from'          => $c > 0 ? self::iso($chapters[$c - 1]['cutoff']) : null,
                 'to'            => self::iso($ch['cutoff']),
                 'first_scan_at' => $ch['scans'] ? self::iso($scans[$ch['scans'][0]]['at']) : null,
-                'last_scan_at'  => $ch['scans'] ? self::iso($scans[end($ch['scans'])]['at']) : null,
+                'last_scan_at'  => self::iso($lastScan),
                 'scanned_by'    => implode(', ', array_unique(array_filter(array_map(fn ($s) => $scans[$s]['by'] ?? null, $ch['scans'])))) ?: null,
-                'pickups'       => array_map(fn ($p) => ['id' => $p['id'], 'picked_up_at' => self::iso($p['at']), 'charged_count' => $p['charged_count'],
+                'pickups'       => array_map(fn ($p, $own) => $own + ['id' => $p['id'], 'picked_up_at' => self::iso($p['at']), 'charged_count' => $p['charged_count'],
                     'charged_amount_cents' => $p['charged_amount_cents'], 'charged_derived' => $p['charged_derived'], 'gap_settled' => $p['gap_settled'] ?? null,
-                    'gap_note' => $p['gap_note'] ?? null, 'note' => $p['note'], 'source' => $p['source']], $ch['pickups']),
+                    'gap_note' => $p['gap_note'] ?? null, 'note' => $p['note'], 'source' => $p['source']],
+                    $ch['pickups'], self::perPickup($ch['pickups'], $rows, $own[$c], $notices, $duplicates, $pairs, $totalsOnly)),
                 'counts'        => $counts,
                 'rows'          => $rows,
                 'cutoff'        => $ch['cutoff'],
+                'scan_ids'      => array_map(fn ($s) => $scans[$s]['id'], $ch['scans']),
             ];
             $laterPickupDone = $laterPickupDone || (! $isOpen && ! $pending);
         }
         ksort($out);
 
         return ['open' => array_pop($out), 'chapters' => $out];
+    }
+
+    /**
+     * What each receipt of a chapter was for: the packages announced since the one before it. How many of those were scanned (found) and
+     * which are missing only when they have numbers: scans cannot be split between receipts without them (found: null).
+     */
+    private static function perPickup(array $pickups, array $rows, array $own, array $notices, array $duplicates, array $pairs, bool $totalsOnly): array
+    {
+        $missing = [];
+        foreach ($rows as $r) {
+            if ($r['status'] === 'missing') $missing[$r['notice']['id']] = $r['tracking'];
+        }
+        $out = [];
+        $from = PHP_INT_MIN;
+        foreach ($pickups as $p) {
+            $mine = array_filter($own, fn ($n) => ! isset($duplicates[$n]) && $notices[$n]['at'] > $from && $notices[$n]['at'] <= $p['at']);
+            $numbered = count(array_filter($mine, fn ($n) => $notices[$n]['key']));
+            $out[] = [
+                'announced' => count($mine),
+                'found'     => ! $totalsOnly && $numbered * 2 > count($mine) ? count(array_filter($mine, fn ($n) => isset($pairs[$n]))) : null,
+                'missing'   => array_values(array_filter(array_map(fn ($n) => $missing[$notices[$n]['id']] ?? null, $mine))),
+            ];
+            $from = $p['at'];
+        }
+
+        return $out;
     }
 
     /** Adds what each label can be compared by: 'main' (its number), 'numbers' (that one and the others printed), 'codes' (barcodes). */
@@ -369,8 +422,14 @@ class MailboxReconciler
             foreach (array_reverse($pickups, true) as $k => $p) {
                 $late = $chapters[$i]['start'] - $p['at'];
                 if ($late < 0) continue;
-                if ($late <= self::PICKUP_AFTER) {
-                    $to = $chapterOfPickup[$k];
+                $to = $chapterOfPickup[$k];
+                // never more than it was charged for (and one): the rest is another visit, whose receipt did not come
+                $charged = array_map(fn ($x) => $x['charged_count'] ?? $x['charged_derived'], $chapters[$to]['pickups']);
+                $known = ! in_array(null, $charged, true);
+                $fits = $known && count($chapters[$to]['scans']) + count($chapters[$i]['scans']) <= array_sum($charged) + 1;
+                // within a day; or days later, when nobody had scanned what a receipt charged
+                if ($late <= self::PICKUP_AFTER ? ! $known || $fits : $fits && $late <= self::LATE_SCAN && $p['source'] === 'receipt' && ! $chapters[$to]['scans']) {
+                    if (! $chapters[$to]['scans']) $chapters[$to]['key'] = $chapters[$i]['key'];
                     $chapters[$to]['scans'] = [...$chapters[$to]['scans'], ...$chapters[$i]['scans']];
                     $chapters[$i]['scans'] = [];
                 }
@@ -457,22 +516,26 @@ class MailboxReconciler
         ];
     }
 
-    private static function level(array $n, array $rows, bool $noData, bool $totalsOnly, bool $toScan): string
+    /** Why a chapter is not right, the worst first. */
+    private static function reasons(array $n, array $rows, bool $totalsOnly, bool $toScan, ?string $receipt): array
     {
-        if ($n['missing'] > 0 || $n['charged_gap'] > 0) return 'red';
-        if ($noData) return 'no_data';
-        if (($n['charged'] !== null && $n['charged'] < $n['scanned']) || $toScan) return 'amber';
+        // the PO box announces and charges within a package of each other: when all that was charged is here, one notice more or less is nothing
+        $slack = $n['charged'] === $n['scanned'] ? 1 : 0;
+        $diff = $n['announced'] - $n['late'] - $n['scanned'];
+        $is = ['missing' => $n['missing'] > 0, 'charged_gap' => $n['charged_gap'] > 0, 'not_scanned' => $toScan,
+            'charged_less' => $n['charged'] !== null && $n['charged'] < $n['scanned']];
         if (! $totalsOnly) {
             // announced and scanned can only differ here by rows that already say why (late, recent, repeated, settled)
-            return $n['unannounced'] || $n['probable'] || $n['unreadable'] ? 'amber' : 'ok';
+            $is += ['unannounced' => $n['unannounced'] > ($diff === -1 ? $slack : 0), 'probable' => $n['probable'] > 0, 'unreadable' => $n['unreadable'] > 0];
+        } else {
+            // totals: packages that came in another pickup are explained, and so is each row a person settled
+            $settled = array_filter($rows, fn ($r) => $r['status'] === 'resolved');
+            $notices = count(array_filter($settled, fn ($r) => ! $r['scan']));
+            $scans = count(array_filter($settled, fn ($r) => ! $r['notice'] && $r['resolution']['reason'] !== 'duplicate')); // an extra photo is already out of the total
+            $is['announced_differs'] = abs($diff) > $slack && ($diff > $notices || $diff < -$scans);
         }
-        // totals: packages that came in another pickup are explained, and so is each row a person settled
-        $diff = $n['announced'] - $n['late'] - $n['scanned'];
-        $settled = array_filter($rows, fn ($r) => $r['status'] === 'resolved');
-        $notices = count(array_filter($settled, fn ($r) => ! $r['scan']));
-        $scans = count(array_filter($settled, fn ($r) => ! $r['notice'] && $r['resolution']['reason'] !== 'duplicate')); // an extra photo is already out of the total
 
-        return $diff > $notices || $diff < -$scans ? 'amber' : 'ok';
+        return [...array_keys(array_filter($is)), ...($receipt ? [$receipt] : [])];
     }
 
     private static function iso(?int $at): ?string
@@ -547,10 +610,18 @@ class MailboxReconciler
         return $this->flagged($this->between($now - self::FLAG_DAYS * self::DAY, $now));
     }
 
+    /** The chapters of the last days, oldest first, each with its rows (App\Services\MailboxAlerts). */
+    public function recent(int $days): array
+    {
+        $now = now()->getTimestamp();
+
+        return $this->between($now - $days * self::DAY, $now)['chapters'];
+    }
+
     private function flagged(array $view): array
     {
-        // still being scanned: nothing to act on yet
-        $done = array_filter(array_reverse($view['chapters']), fn ($c) => $c['level'] !== 'pending');
+        // still being scanned: nothing to act on yet. One that is ok has nothing either (one package more or less than announced)
+        $done = array_filter(array_reverse($view['chapters']), fn ($c) => $c['level'] !== 'ok' && ($c['level'] !== 'pending' || $c['state'] === 'closed'));
         $rows = array_merge([], ...array_column($done, 'rows'));
 
         // a doubt between two pickups is listed once, with its scan
@@ -559,7 +630,7 @@ class MailboxReconciler
 
     private static function chapter(array $c): array
     {
-        unset($c['rows'], $c['cutoff']);
+        unset($c['rows'], $c['cutoff'], $c['scan_ids']);
 
         return $c;
     }
@@ -594,7 +665,7 @@ class MailboxReconciler
                 'reason' => $r->reason, 'note' => $r->note, 'by' => $r->name, 'at' => self::ts($r->updated_at)])->all();
 
         $view = self::reconcile($scans, $notices, $pickups, $resolutions, now()->getTimestamp(), self::ts(DB::table('mailbox_notices')->min('received_at')),
-            (bool) config('mailbox.near_matches'));
+            (bool) config('mailbox.near_matches'), self::ts(DB::table('mailbox_pickups')->where('source', 'receipt')->min('picked_up_at')));
         if ($cut) {
             $view['chapters'] = array_values(array_filter($view['chapters'], fn ($c) => $c['cutoff'] >= $from && $c['cutoff'] <= $to + self::PICKUP_BEFORE));
         }

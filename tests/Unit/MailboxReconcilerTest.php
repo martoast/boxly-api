@@ -549,4 +549,113 @@ class MailboxReconcilerTest extends TestCase
         $this->assertSame(['missing', 'missing', 'unannounced'], $go([$scan], [$like('1ZTEST000012345618'), $like('1ZTEST000012345628')]), 'two it could be');
         $this->assertSame(['matched', 'missing'], $go([$scan], [$like('1ZTEST000012345618'), $like('1ZTEST000012345678')]), 'the label has its own notice');
     }
+
+    // ---- receipts (round 2) ------------------------------------------------------------------
+
+    private function receipt(string $at, ?int $charged): array
+    {
+        return ['source' => 'receipt'] + $this->pickup($at, $charged);
+    }
+
+    private function many(int $n, string $from, bool $scans, bool $numbers = false, int $first = 1): array
+    {
+        return array_map(function ($i) use ($from, $scans, $numbers, $first) {
+            $at = gmdate('Y-m-d H:i:s', $this->at($from) + 20 * $i);
+
+            return $scans ? $this->scan($at, $this->ups($first + $i)) : $this->notice($at, $numbers ? $this->ups($first + $i) : null);
+        }, range(0, $n - 1));
+    }
+
+    private function last(array $r): array
+    {
+        $c = end($r['chapters']);
+
+        return [$c['level'], $c['reasons']];
+    }
+
+    public function test_never_green_without_a_receipt_once_receipts_arrive(): void
+    {
+        $first = $this->receipt('2027-03-01 18:00', 1);
+        $old = $this->scan('2027-03-01 18:01', 'X');
+        foreach ([true, false] as $numbers) {
+            $this->id = 10;
+            [$scans, $notices] = [[$old, ...$this->many(3, '2027-03-10 18:00', true)], [$this->notice('2027-03-01 10:00', null), ...$this->many(3, '2027-03-09 18:00', false, $numbers)]];
+            $see = fn (string $now, array $more = []) => $this->last($this->run_($scans, $notices, [$first, ...$more], now: $now));
+            $this->assertSame(['pending', []], $see('2027-03-10 18:20'), 'still scanning');
+            $this->assertSame(['pending', ['awaiting_receipt']], $see('2027-03-10 18:40'));
+            $this->assertSame(['pending', ['awaiting_receipt']], $see('2027-03-11 18:00'));
+            $this->assertSame(['amber', ['no_receipt']], $see('2027-03-11 18:01'), 'a day after the last scan');
+            $this->assertSame(['amber', ['no_receipt']], $see('2027-03-11 18:01', [$this->pickup('2027-03-10 17:50')]), 'typed by hand without a count is no receipt');
+            $this->assertSame(['ok', []], $see('2027-03-11 18:01', [$this->receipt('2027-03-10 18:02', 3)]), 'it came, paid two minutes after the first scan');
+            $this->assertSame(['ok', []], $see('2027-03-11 18:01', [$this->receipt('2027-03-10 20:59', 3)]), 'paid hours after the scans');
+        }
+        $r = $this->run_($scans, $notices, [$this->receipt('2027-03-12 18:00', 1)], now: '2027-03-11 18:01');
+        $this->assertSame(['ok', []], [$r['chapters'][1]['level'], $r['chapters'][1]['reasons']], 'before the first receipt nobody expected one');
+    }
+
+    public function test_a_missing_package_is_red_before_its_receipt_comes(): void
+    {
+        $scans = $this->many(2, '2027-03-10 18:00', true);
+        $notices = $this->many(3, '2027-03-09 18:00', false, true);
+        $c = $this->run_($scans, $notices, [$this->receipt('2027-03-01 18:00', 1)], now: '2027-03-10 19:00')['chapters'];
+        $this->assertSame(['red', ['missing', 'awaiting_receipt']], $this->last(['chapters' => $c]));
+    }
+
+    public function test_two_receipts_in_one_session_are_told_apart(): void
+    {
+        // paid on two days, scanned together: 9 + 14 announced without numbers
+        $notices = [...$this->many(9, '2027-03-09 18:00', false), ...$this->many(14, '2027-03-10 18:00', false)];
+        $c = $this->run_($this->many(6, '2027-03-10 21:20', true), $notices, [$this->receipt('2027-03-10 01:17', 9), $this->receipt('2027-03-10 21:02', 14)])['chapters'];
+        $this->assertCount(1, $c);
+        $this->assertSame([[9, 9, null], [14, 14, null]], array_map(fn ($p) => [$p['charged_count'], $p['announced'], $p['found']], $c[0]['pickups']), 'without numbers the scans are not split');
+        $this->assertSame([23, 6, 'red', ['charged_gap', 'announced_differs']], [$c[0]['counts']['charged'], $c[0]['counts']['scanned'], $c[0]['level'], $c[0]['reasons']]);
+
+        // minutes apart, with numbers: 3 + 2, and the second receipt lacks one
+        $notices = [...$this->many(3, '2027-03-10 18:00', false, true), ...$this->many(2, '2027-03-10 20:05', false, true, 4)];
+        $c = $this->run_($this->many(4, '2027-03-10 20:00', true), $notices, [$this->receipt('2027-03-10 20:04', 3), $this->receipt('2027-03-10 22:13', 2)], now: '2027-03-12 20:00')['chapters'];
+        $this->assertSame([[3, 3, []], [2, 1, [$this->ups(5)]]], array_map(fn ($p) => [$p['announced'], $p['found'], $p['missing']], $c[0]['pickups']));
+    }
+
+    public function test_one_notice_more_or_less_is_normal_when_all_that_was_charged_is_here(): void
+    {
+        foreach ([[3, 'ok'], [4, 'ok'], [2, 'ok'], [5, 'amber'], [1, 'amber']] as [$announced, $level]) {
+            $c = $this->run_($this->many(3, '2027-03-10 18:00', true), $this->many($announced, '2027-03-09 18:00', false), [$this->receipt('2027-03-10 18:05', 3)])['chapters'][0];
+            $this->assertSame($level, $c['level'], "announced {$announced}, no numbers");
+        }
+        $three = $this->many(3, '2027-03-10 18:00', true);
+        $c = $this->run_($three, $this->many(2, '2027-03-09 18:00', false, true), [$this->receipt('2027-03-10 18:05', 3)])['chapters'][0];
+        $this->assertSame(['ok', 1], [$c['level'], $c['counts']['unannounced']], 'one was not announced');
+        $extra = $this->many(4, '2027-03-09 18:00', false, true);
+        $receipt = $this->receipt('2027-03-10 18:05', 3);
+        $c = $this->run_($three, $extra, [$receipt])['chapters'][0];
+        $this->assertSame(['ok', 0], [$c['level'], $c['counts']['missing']], 'announced while paying: it comes in the next one');
+        $c = $this->run_([...$three, $this->scan('2027-03-12 18:00', 'X')], $extra, [$receipt, $this->receipt('2027-03-12 18:01', 1)])['chapters'][0];
+        $this->assertSame(['red', 1], [$c['level'], $c['counts']['missing']], '…and it did not');
+        $c = $this->run_($three, $extra, [$this->receipt('2027-03-10 18:05', 4)])['chapters'][0];
+        $this->assertSame('red', $c['level'], 'charged and not here');
+    }
+
+    public function test_paid_and_scanned_two_days_later_is_one_pickup(): void
+    {
+        $paid = $this->receipt('2027-03-10 21:41', 6);
+        $c = $this->run_([], [], [$paid], now: '2027-03-11 21:41')['chapters'];
+        $this->assertSame(["p{$paid['id']}", 'red', ['charged_gap', 'not_scanned']], [$c[0]['key'], $c[0]['level'], $c[0]['reasons']]);
+        $scans = $this->many(6, '2027-03-12 21:00', true);
+        $c = $this->run_($scans, $this->many(6, '2027-03-10 18:00', false), [$paid])['chapters'];
+        $this->assertSame([1, "s{$scans[0]['id']}", 'ok'], [count($c), $c[0]['key'], $c[0]['level']]);
+        $this->assertCount(2, $this->run_($scans, [], [$paid, $this->receipt('2027-03-12 21:10', 6)])['chapters'], 'those have their own receipt');
+        $this->assertCount(2, $this->run_($this->many(8, '2027-03-12 21:00', true), [], [$paid])['chapters'], 'more than it was charged for: another pickup');
+        $this->assertCount(2, $this->run_($this->many(6, '2027-03-13 21:42', true), [], [$paid])['chapters'], 'three days');
+    }
+
+    public function test_the_next_days_visit_without_its_receipt_does_not_hide_in_the_one_before(): void
+    {
+        $scans = [...$this->many(3, '2027-03-10 22:00', true), ...$this->many(2, '2027-03-11 20:40', true, first: 50)];
+        $notices = [...$this->many(3, '2027-03-10 18:00', false), ...$this->many(2, '2027-03-11 18:00', false)];
+        $c = $this->run_($scans, $notices, [$this->receipt('2027-03-10 22:02', 3)])['chapters'];
+        $this->assertSame([['ok', []], ['amber', ['no_receipt']]], array_map(fn ($c) => [$c['level'], $c['reasons']], $c));
+        // two of the five charged, scanned the next day: they are of that one
+        $c = $this->run_($scans, $notices, [$this->receipt('2027-03-10 22:02', 5)])['chapters'];
+        $this->assertSame([1, 5], [count($c), $c[0]['counts']['scanned']]);
+    }
 }

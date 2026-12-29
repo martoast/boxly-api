@@ -78,3 +78,7 @@ Schedule::call($inProcess('boxly:campaigns-scheduled'))->name('boxly:campaigns-s
 // The admin Telemetry page's figures, rebuilt every 10 minutes so the page reads them at once (Alex 2026-12-22: "takes forever to
 // load"; a build takes ~8 s)
 Schedule::call(fn () => \App\Http\Controllers\AdminTelemetryController::refresh())->name('boxly:telemetry-cache')->everyTenMinutes()->withoutOverlapping();
+
+// PO box check (Alex 2026-12-28): an email when a pickup is missing packages or its receipt, or the PO box's notices or receipts stop.
+// Once each (table mailbox_alerts); its very first run only remembers what is already there.
+Schedule::call($inProcess('boxly:mailbox-alerts'))->name('boxly:mailbox-alerts')->everyTenMinutes()->withoutOverlapping();

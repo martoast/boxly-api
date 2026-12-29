@@ -16,4 +16,10 @@ return [
      */
     'near_matches' => (bool) env('MAILBOX_NEAR_MATCHES', false),
 
+    /*
+     * alert_email: who is told when a pickup does not add up or the PO box goes quiet (boxly:mailbox-alerts). Alex and Erick both read
+     * this one. Empty: nobody, the command does nothing.
+     */
+    'alert_email' => env('MAILBOX_ALERT_EMAIL', 'contact@boxly.mx'),
+
 ];
