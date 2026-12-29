@@ -89,10 +89,7 @@ class MailboxAlerts
 
     private function pickups(int $now, int $began): array
     {
-        $told = ['pickups' => [], 'scans' => []];
-        foreach (MailboxAlert::where('kind', 'pickup')->whereIn('status', ['sent', 'seen'])->get() as $a) {
-            foreach ($told as $what => $_) $told[$what] += array_flip($a->refs[$what] ?? []);
-        }
+        $told = MailboxAlert::where('kind', 'pickup')->whereIn('status', ['sent', 'seen'])->orderBy('id')->get();
 
         $events = [];
         foreach ($this->check->recent(10) as $c) {
@@ -105,16 +102,27 @@ class MailboxAlerts
             // ONE MAIL PER PICKUP, by what it is made of: its key changes with its first scan and its receipt. A pickup is told by its own id;
             // one without any (told as "no receipt") by its scans, and the receipt that comes later is of the same one
             $ids = array_column($c['pickups'], 'id');
-            $new = array_values(array_diff($ids, array_keys($told['pickups'])));
-            if (($ids && ! $new) || array_intersect($c['scan_ids'], array_keys($told['scans']))) continue;
-            $events[] = ['key' => 'pickup:' . ($new ? 'p' . min($new) : 's' . $c['scan_ids'][0]), 'kind' => 'pickup',
-                'refs' => ['pickups' => $ids, 'scans' => $ids ? [] : $c['scan_ids']], 'alert' => $this->pickupAlert($c)];
+            $byScans = $told->filter(fn ($a) => array_intersect($c['scan_ids'], $a->refs['scans'] ?? []));
+            $before = $told->filter(fn ($a) => array_intersect($ids, $a->refs['pickups'] ?? []))->merge($byScans)->sortBy('id');
+            $new = array_values(array_diff($ids, ...$told->map(fn ($a) => $a->refs['pickups'] ?? [])->all()));
+            $key = 'pickup:' . ($new ? 'p' . min($new) : 's' . ($c['scan_ids'][0] ?? ''));
+            $late = false;
+            if ($before->isNotEmpty() && $before->every(fn ($a) => $a->status === 'sent' && ! empty($a->refs['no_receipt']))) {
+                // THE ONE SECOND MAIL: "no receipt" was told, it came after all, and packages are missing
+                if ($c['level'] !== 'red' || $c['counts']['charged'] === null) continue;
+                $key = 'late_receipt:' . $before->first()->event_key;
+                $late = true;
+            } elseif (($ids && ! $new) || $byScans->isNotEmpty()) {
+                continue;
+            }
+            $events[] = ['key' => $key, 'kind' => 'pickup', 'refs' => ['pickups' => $ids, 'scans' => $ids ? [] : $c['scan_ids'], 'no_receipt' => $c['level'] !== 'red'],
+                'alert' => $this->pickupAlert($c, $late)];
         }
 
         return $events;
     }
 
-    private function pickupAlert(array $c): array
+    private function pickupAlert(array $c, bool $late): array
     {
         $n = $c['counts'];
         $last = end($c['pickups']) ?: null;
@@ -124,7 +132,7 @@ class MailboxAlerts
         $missing = $numbers('missing');
         // charged, and announced just before paying ("maybe in the next one" on the screen): the likeliest ones
         if (count($missing) < $gone) $missing = [...$missing, ...$numbers('recent')];
-        $lines = [];
+        $lines = $late ? ['Ya llegó el recibo que faltaba.'] : [];
         if ($c['state'] === 'to_scan') {
             $subject = "No se ha escaneado la recolección del {$day}" . ($n['charged'] ? ' (' . $this->packages($n['charged']) . ')' : '');
             $lines[] = 'Se recogió y pasó más de un día sin que se escaneara ningún paquete en San Diego.';

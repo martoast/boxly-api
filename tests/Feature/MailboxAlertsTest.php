@@ -150,8 +150,61 @@ class MailboxAlertsTest extends LiveShoppingTestCase
         $this->assertSame([], $this->at('2027-03-03 23:20'));
         $this->assertSame(['No llegó el recibo de la recolección del 2 mar'], $this->at('2027-03-03 23:40'));
         $this->assertSame('—', Mail::sent(MailboxAlertMail::class)->first()->alert['counts']['Cobrados']);
-        $this->receipt('2027-03-02 23:30', 11);
-        $this->assertSame([], $this->at('2027-03-04 00:00'), 'told already, though it is red now');
+        $this->assertSame([], $this->at('2027-03-03 23:50'));
+
+        // it came, and three are missing: one second mail, never a third
+        $r = $this->receipt('2027-03-02 23:30', 11);
+        $this->assertSame(['Faltan 3 paquetes de la recolección del 2 mar'], $this->at('2027-03-04 00:00'));
+        $this->assertSame('Ya llegó el recibo que faltaba.', Mail::sent(MailboxAlertMail::class)->last()->alert['lines'][0]);
+        $this->assertSame(1, MailboxAlert::where('event_key', 'like', 'late_receipt:pickup:s%')->where('status', 'sent')->count());
+        $this->assertSame([], $this->at('2027-03-04 00:10'));
+        $r->update(['charged_count' => 13]);
+        $this->assertSame([], $this->at('2027-03-04 00:20'), 'edited');
+        $r->delete();
+        $this->receipt('2027-03-02 23:31', 12);
+        $this->assertSame([], $this->at('2027-03-04 00:30'), 'the same receipt under another id');
+    }
+
+    public function test_a_late_receipt_that_adds_up_or_comes_after_three_days_sends_nothing(): void
+    {
+        foreach (['2027-03-04 00:00' => 8, '2027-03-05 23:40' => 11] as $comes => $charged) {
+            foreach ([MailboxAlert::class, MailboxPickup::class, MailboxNotice::class, LabelScan::class] as $m) $m::query()->delete();
+            $this->began();
+            $this->notices('2027-03-02 18:00', 8);
+            $this->scans('2027-03-02 23:26', 8);
+            $this->assertCount(1, $this->at('2027-03-03 23:40'));
+            $this->notices('2027-03-04 18:00', 1);
+            $this->receipt('2027-03-02 23:30', $charged);
+            $this->assertSame([], $this->at($comes), "{$charged} charged");
+        }
+    }
+
+    public function test_the_second_mail_for_a_visit_typed_by_hand_and_when_sending_fails(): void
+    {
+        $this->began();
+        $this->notices('2027-03-02 18:00', 8);
+        $this->scans('2027-03-02 23:26', 8);
+        $p = MailboxPickup::create(['picked_up_at' => '2027-03-02 23:20']); // "I do not have the receipt"
+        $this->assertSame(['No llegó el recibo de la recolección del 2 mar'], $this->at('2027-03-03 23:40'));
+        $p->update(['source' => 'receipt', 'charged_count' => 10]); // the receipt joins it
+        $fake = Mail::getFacadeRoot();
+        Mail::swap($broken = \Mockery::mock());
+        $broken->shouldReceive('to')->once()->andThrow(new \RuntimeException('smtp down'));
+        Carbon::setTestNow('2027-03-04 00:00');
+        $this->artisan('boxly:mailbox-alerts')->assertFailed()->run();
+        Mail::swap($fake);
+        $this->assertSame(['Faltan 2 paquetes de la recolección del 2 mar'], $this->at('2027-03-04 00:10'));
+        $this->assertSame([], $this->at('2027-03-04 00:20'));
+    }
+
+    public function test_missing_packages_told_without_a_receipt_are_not_told_again_when_it_comes(): void
+    {
+        $this->began();
+        $this->notices('2027-03-02 18:00', 5, true);
+        $this->scans('2027-03-02 23:26', 4, true);
+        $this->assertSame(['Falta 1 paquete de la recolección del 2 mar'], $this->at('2027-03-03 23:40'));
+        $this->receipt('2027-03-02 23:30', 5);
+        $this->assertSame([], $this->at('2027-03-04 00:00'));
     }
 
     public function test_paid_and_never_scanned_then_scanned_two_days_later(): void
