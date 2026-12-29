@@ -20,6 +20,9 @@ return new class extends Migration
             $table->string('source', 20)->default('manual'); // manual | receipt
             $table->string('external_id', 191)->nullable()->unique();
             $table->text('note')->nullable();
+            // charged and not scanned, and a person knows why: how many packages that covers, and the reason
+            $table->unsignedInteger('gap_settled')->nullable();
+            $table->text('gap_note')->nullable();
             $table->foreignId('created_by')->nullable()->constrained('users')->nullOnDelete();
             $table->timestamps();
         });

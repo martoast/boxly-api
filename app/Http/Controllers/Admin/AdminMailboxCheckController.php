@@ -64,14 +64,20 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
             'charged_count'        => 'nullable|integer|min:0|max:5000',
             'charged_amount_cents' => 'nullable|integer|min:0|max:100000000',
             'note'                 => 'nullable|string|max:2000',
+            'gap_settled'          => 'nullable|integer|min:0|max:5000',
+            'gap_note'             => 'nullable|string|max:2000',
         ]);
+        abort_if(! empty($data['gap_settled']) && trim($data['gap_note'] ?? '') === '', 422, 'Say why in gap_note.');
         $data['picked_up_at'] = Carbon::parse($data['picked_up_at'])->utc();
         $pickup = MailboxPickup::create($data + ['source' => 'manual', 'created_by' => $request->user()->id]);
 
         return response()->json(['pickup' => $this->pickup($pickup)], 201);
     }
 
-    /** Correct a registered visit to the PO box; only the fields sent change. */
+    /**
+     * Correct a registered visit to the PO box; only the fields sent change. gap_settled (with gap_note) says how many packages were
+     * charged and not scanned for a known reason: that many leave the flag, a larger gap raises it again.
+     */
     public function updatePickup(Request $request, MailboxPickup $pickup)
     {
         $data = $request->validate([
@@ -79,7 +85,10 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
             'charged_count'        => 'nullable|integer|min:0|max:5000',
             'charged_amount_cents' => 'nullable|integer|min:0|max:100000000',
             'note'                 => 'nullable|string|max:2000',
+            'gap_settled'          => 'nullable|integer|min:0|max:5000',
+            'gap_note'             => 'nullable|string|max:2000',
         ]);
+        abort_if(! empty($data['gap_settled']) && trim($data['gap_note'] ?? '') === '', 422, 'Say why in gap_note.');
         if (isset($data['picked_up_at'])) {
             $data['picked_up_at'] = Carbon::parse($data['picked_up_at'])->utc();
         }
@@ -112,6 +121,8 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
             ['reason' => $data['reason'], 'note' => $data['note'] ?? null, 'created_by' => $request->user()->id],
         );
 
+        $resolution->touch(); // said again, now: a pair is only confirmed by what was said after both were here
+
         return response()->json(['resolution' => ['id' => $resolution->id, 'reason' => $resolution->reason, 'note' => $resolution->note,
             'by' => $request->user()->name, 'at' => $resolution->updated_at->toIso8601ZuluString()]], 201);
     }
@@ -125,16 +136,19 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
     }
 
     /**
-     * Read a WhatsApp "Export chat" .txt of the PO box's chat. Only the PO box's own messages count: the sender given, else the
-     * one who wrote the most tracking numbers (`sender` and `senders` say who was taken). dry_run=1 saves nothing and adds sample
-     * rows. tz: the phone's zone (default America/Los_Angeles).
+     * Read a WhatsApp "Export chat" .txt of the PO box's chat. Only the PO box's own messages count, and a person says whose they
+     * are: dry_run=1 saves nothing and suggests one (`sender`, `sender_known` when it is the PO box we have on file; `senders` lists
+     * all), saving needs `sender`. The blank notices Suite saved are filled in; a message without one is a new notice. `left_blank`:
+     * blank notices of those dates that stay blank; `warning` when the file seems to be of another time zone. tz: the phone's zone
+     * (default America/Los_Angeles).
      */
     public function import(Request $request)
     {
+        $dryRun = $request->boolean('dry_run');
         $data = $request->validate([
             'file'    => 'required|file|max:20480',
             'tz'      => 'nullable|timezone',
-            'sender'  => 'nullable|string|max:200',
+            'sender'  => [$dryRun ? 'nullable' : 'required', 'string', 'max:200'],
             'dry_run' => 'nullable|boolean',
         ]);
         $txt = (string) file_get_contents($request->file('file')->getRealPath());
@@ -145,17 +159,17 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
         $senders = [];
         foreach ($messages as &$m) {
             $m['numbers'] = MailboxNoticeText::trackingNumbers((string) $m['text']);
-            $senders[$m['sender']] ??= ['name' => (string) $m['sender'], 'messages' => 0, 'tracking_numbers' => 0];
+            $senders[$m['sender']] ??= ['name' => (string) $m['sender'], 'messages' => 0, 'tracking_numbers' => 0, 'known' => $this->isPoBox((string) $m['sender'])];
             $senders[$m['sender']]['messages']++;
             $senders[$m['sender']]['tracking_numbers'] += count($m['numbers']);
         }
         unset($m);
-        usort($senders, fn ($a, $b) => [$b['tracking_numbers'], $b['messages']] <=> [$a['tracking_numbers'], $a['messages']]);
+        // the PO box we have on file, else a guess: who wrote the most tracking numbers
+        usort($senders, fn ($a, $b) => [$b['known'], $b['tracking_numbers'], $b['messages']] <=> [$a['known'], $a['tracking_numbers'], $a['messages']]);
         $sender = $data['sender'] ?? $senders[0]['name'];
         $theirs = array_values(array_filter($messages, fn ($m) => (string) $m['sender'] === $sender));
         abort_if(! $theirs, 422, 'Nobody with that name wrote in this chat.');
 
-        $dryRun = $request->boolean('dry_run');
         $saved = (new MailboxNoticeStore())->save('import', array_map(fn ($m) => ['id' => $m['external_id'], 'at' => $m['received_at'],
             'text' => $m['text'], 'numbers' => $m['numbers']], $theirs), $dryRun);
 
@@ -163,15 +177,33 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
             'messages'         => count($theirs),
             'created'          => $saved['created'],
             'updated'          => $saved['updated'],
+            'filled'           => $saved['filled'],
+            'left_blank'       => $saved['left_blank'],
+            'reopened'         => $saved['reopened'],
             'without_tracking' => count(array_filter($theirs, fn ($m) => ! $m['numbers'])),
+            'warning'          => $saved['shift_hours'] === null ? null : ['code' => 'time_zone', 'shift_hours' => $saved['shift_hours'],
+                'message' => sprintf('This file seems to be of another time zone: moved by %+d h its messages fall on the blank notices.', $saved['shift_hours'])],
             'sender'           => $sender,
+            'sender_known'     => $this->isPoBox($sender),
             'senders'          => $senders,
         ] + ($dryRun ? ['dry_run' => true, 'sample' => $saved['sample']] : []));
     }
 
+    /** config mailbox.senders: by contact name, or by phone when the chat shows the number. */
+    private function isPoBox(string $sender): bool
+    {
+        $digits = fn (string $s) => preg_match('/^[\d\s()+.-]+$/', $s) ? substr(preg_replace('/\D/', '', $s), -10) : '';
+        foreach (config('mailbox.senders', []) as $known) {
+            if (mb_strtolower($known) === mb_strtolower($sender) || (strlen($digits($known)) === 10 && $digits($known) === $digits($sender))) return true;
+        }
+
+        return false;
+    }
+
     /**
      * Suite posts the PO box's WhatsApp messages here (a token with only the 'mailbox:ingest' ability, or an admin). Safe to
-     * repeat: a message already here is only filled in where it was blank. created / updated count packages (rows).
+     * repeat: a message already here is only filled in where it was blank. The numbers are read from the text; tracking_numbers only
+     * counts while there is none, and only what is surely a carrier's. created / updated count packages (rows).
      */
     public function ingest(Request $request)
     {
@@ -186,24 +218,29 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
             'messages.*.tracking_numbers.*' => 'string|max:100',
         ]);
         $saved = (new MailboxNoticeStore())->save('whatsapp', array_map(function ($m) {
-            $given = array_filter(array_map(fn ($t) => strtoupper(trim($t)), $m['tracking_numbers'] ?? []), fn ($t) => MailboxNoticeText::key($t) !== '');
+            $text = trim($m['text'] ?? '') === '' ? null : $m['text'];
 
             return [
-                'id' => $m['message_id'], 'at' => Carbon::parse($m['received_at'])->utc(), 'text' => $m['text'] ?? null,
+                'id' => $m['message_id'], 'at' => Carbon::parse($m['received_at'])->utc(), 'text' => $text,
                 'media_url' => $m['media_url'] ?? null, 'raw_type' => $m['raw_type'] ?? null,
-                'numbers' => [
-                    ...array_map(fn ($t) => MailboxNoticeText::trackingNumbers($t)[0] ?? ['tracking' => $t, 'carrier' => null], array_values($given)),
-                    ...MailboxNoticeText::trackingNumbers($m['text'] ?? ''),
-                ],
+                'numbers' => $text !== null ? MailboxNoticeText::trackingNumbers($text) : $this->sureNumbers($m['tracking_numbers'] ?? []),
             ];
         }, $data['messages']));
 
         return response()->json(['created' => $saved['created'], 'updated' => $saved['updated']]);
     }
 
+    /** Of the numbers Suite picked out without the words: 12, 15 or 20 bare digits may be anything, and an unknown format too. */
+    private function sureNumbers(array $candidates): array
+    {
+        $candidates = array_filter($candidates, fn ($t) => ! preg_match('/^(?:\d{12}|\d{15}|\d{20})$/', preg_replace('/[^0-9A-Za-z]/', '', $t)));
+
+        return array_values(array_filter(array_map(fn ($t) => MailboxNoticeText::trackingNumbers($t)[0] ?? null, $candidates)));
+    }
+
     private function pickup(MailboxPickup $p): array
     {
         return ['id' => $p->id, 'picked_up_at' => $p->picked_up_at->toIso8601ZuluString(), 'charged_count' => $p->charged_count,
-            'charged_amount_cents' => $p->charged_amount_cents, 'note' => $p->note, 'source' => $p->source];
+            'charged_amount_cents' => $p->charged_amount_cents, 'gap_settled' => $p->gap_settled, 'gap_note' => $p->gap_note, 'note' => $p->note, 'source' => $p->source];
     }
 }

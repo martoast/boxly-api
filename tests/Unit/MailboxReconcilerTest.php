@@ -147,7 +147,7 @@ class MailboxReconcilerTest extends TestCase
             $this->assertCount($joins ? 1 : 2, $r['chapters'], $at);
         }
         $r = $this->run_([$this->scan('2027-03-10 18:00', 'A'), $this->scan('2027-03-11 02:00', 'B')], [], [$this->pickup('2027-03-10 17:00')]);
-        $this->assertSame([1, 0], array_map(fn ($c) => count($c['pickups']), $r['chapters']), 'the first session, not both');
+        $this->assertSame([[1, 2]], array_map(fn ($c) => [count($c['pickups']), $c['counts']['scanned']], $r['chapters']), 'counted once, and the second session is of the same pickup');
     }
 
     public function test_several_pickups_in_one_session_add_up_and_the_latest_is_the_cutoff(): void
@@ -301,7 +301,7 @@ class MailboxReconcilerTest extends TestCase
         $scans = [$this->scan('2027-03-10 18:00', $this->ups(1)), $this->scan('2027-03-17 18:00', $this->ups(2))];
         $notices = [$this->notice('2027-03-12 10:00', $this->ups(2))];
         $r = $this->run_($scans, $notices, first: null);
-        $this->assertSame(['no_data', 'ok'], array_column($r['chapters'], 'level'));
+        $this->assertSame(['no_data', 'no_data'], array_column($r['chapters'], 'level'), 'the notices began in the middle of the second one');
         $this->assertSame(0, $r['chapters'][0]['counts']['unannounced']);
         $r = $this->run_($scans, $notices, [$this->pickup('2027-03-10 17:00', 5)], first: null);
         $this->assertSame('red', $r['chapters'][0]['level'], 'the receipt alone already says 4 are missing');
@@ -318,5 +318,235 @@ class MailboxReconcilerTest extends TestCase
         $c = $this->run_([$this->scan('2027-03-10 18:00', $this->ups(2))], [$gone], [], [$this->settle($gone, 'lost')])['chapters'][0];
         $this->assertSame(['matched'], $this->statuses($c), 'it turned up after all');
         $this->assertSame('lost', $c['rows'][0]['resolution']['reason']);
+    }
+
+    // ---- review findings (2026-12-28) ----------------------------------------------------------
+
+    /** @return array [scans, notices] of n packages scanned from $at on, one a minute, each announced the day before */
+    private function batch(int $n, string $at, int $from = 1): array
+    {
+        $scans = $notices = [];
+        for ($i = 0; $i < $n; $i++) {
+            $scans[] = ['at' => $this->at($at) + $i * 60] + $this->scan($at, $this->ups($from + $i));
+            $notices[] = ['at' => $this->at($at) - 86400] + $this->notice($at, $this->ups($from + $i));
+        }
+
+        return [$scans, $notices];
+    }
+
+    public function test_a_second_visit_without_its_receipt_does_not_switch_the_red_flag_off(): void
+    {
+        $two = [$this->pickup('2027-03-10 17:00', 5), $this->pickup('2027-03-10 17:30')];
+        [$scans, $notices] = $this->batch(2, '2027-03-10 18:00');
+        $c = $this->run_($scans, $notices, $two)['chapters'][0];
+        $this->assertSame(['red', 5, 3, 1], [$c['level'], $c['counts']['charged'], $c['counts']['charged_gap'], $c['counts']['receipts_missing']]);
+        [$scans, $notices] = $this->batch(6, '2027-03-10 18:00');
+        $c = $this->run_($scans, $notices, $two)['chapters'][0];
+        $this->assertSame(['ok', null, 0, 1], [$c['level'], $c['counts']['charged'], $c['counts']['charged_gap'], $c['counts']['receipts_missing']]);
+    }
+
+    public function test_a_label_scanned_hours_later_is_still_of_its_pickup(): void
+    {
+        [$scans, $notices] = $this->batch(4, '2027-03-10 18:00');
+        $scans[3]['at'] = $this->at('2027-03-10 22:00');
+        $r = $this->run_($scans, $notices, [$this->pickup('2027-03-10 17:30', 4)]);
+        $this->assertSame([['ok', 4, 4, 0]], array_map(fn ($c) => [$c['level'], $c['counts']['charged'], $c['counts']['scanned'], $c['counts']['charged_gap']], $r['chapters']));
+
+        // the stray scan does not close the wait for tomorrow's
+        for ($i = 10; $i < 15; $i++) $notices[] = $this->notice('2027-03-10 20:00', $this->ups($i));
+        $scans[3]['at'] = $this->at('2027-03-10 23:00');
+        $r = $this->run_($scans, $notices, [$this->pickup('2027-03-10 17:30', 4)], now: '2027-03-11 09:00');
+        $this->assertSame([['ok'], 5, 0], [array_column($r['chapters'], 'level'), $r['open']['counts']['announced'], $r['chapters'][0]['counts']['missing']]);
+
+        // more than a day later, or after the next pickup, it is not
+        $later = $this->scan('2027-03-11 17:31', $this->ups(30));
+        $this->assertCount(2, $this->run_([...$scans, $later], $notices, [$this->pickup('2027-03-10 17:30', 4)])['chapters']);
+        $r = $this->run_([...$scans, $this->scan('2027-03-11 12:00', $this->ups(31))], [], [$this->pickup('2027-03-10 17:30', 4), $this->pickup('2027-03-11 11:00', 1)]);
+        $this->assertSame([4, 1], array_map(fn ($c) => $c['counts']['scanned'], $r['chapters']));
+    }
+
+    public function test_two_pickups_and_two_bursts_in_a_day_each_keep_their_own(): void
+    {
+        [$a, $na] = $this->batch(2, '2027-03-10 18:00');
+        [$b, $nb] = $this->batch(1, '2027-03-10 21:30', 3);
+        $r = $this->run_([...$a, ...$b], [...$na, ...$nb], [$this->pickup('2027-03-10 17:45', 2), $this->pickup('2027-03-10 20:50', 1)]);
+        $this->assertSame([[2, 2, 'ok'], [1, 1, 'ok']], array_map(fn ($c) => [$c['counts']['charged'], $c['counts']['scanned'], $c['level']], $r['chapters']));
+
+        // registered after scanning: the earlier session has no pickup of its own, so it is this one's even if tomorrow's is in reach
+        [$b, $nb] = $this->batch(1, '2027-03-11 17:00', 3);
+        $r = $this->run_([...$a, ...$b], [...$na, ...$nb], [$this->pickup('2027-03-10 18:30', 2), $this->pickup('2027-03-11 16:30', 1)]);
+        $this->assertSame([[2, 2], [1, 1]], array_map(fn ($c) => [$c['counts']['charged'], $c['counts']['scanned']], $r['chapters']));
+    }
+
+    public function test_both_numbers_of_one_label_are_one_package(): void
+    {
+        $usps = '9400100000000000000017';
+        $scan = $this->scan('2027-03-10 18:00', $this->ups(1), ['other_tracking' => [$usps]]);
+        $both = [$this->notice('2027-03-09 18:00', $this->ups(1)), $this->notice('2027-03-09 18:00', $usps)];
+        $c = $this->run_([$scan], $both, [$this->pickup('2027-03-10 17:00', 1)])['chapters'][0];
+        $this->assertSame(['ok', ['duplicate_notice', 'matched'], 1, 0], [$c['level'], $this->statuses($c), $c['counts']['announced'], $c['counts']['missing']]);
+
+        // two numbers of ONE carrier: a shipment of two boxes whose label names the master one, and the master box never came
+        $scan = $this->scan('2027-03-10 18:00', $this->ups(1), ['other_tracking' => [$this->ups(2)]]);
+        $c = $this->run_([$scan], [$this->notice('2027-03-09 18:00', $this->ups(1)), $this->notice('2027-03-09 18:00', $this->ups(2))])['chapters'][0];
+        $this->assertSame(['red', ['matched', 'missing']], [$c['level'], $this->statuses($c)]);
+    }
+
+    public function test_a_scan_settled_as_an_extra_photo_does_not_cover_a_charged_package(): void
+    {
+        $scans = [$this->scan('2027-03-10 18:00', $this->ups(1)), $this->scan('2027-03-10 18:01', $this->ups(2)), $x = $this->scan('2027-03-10 18:02', null)];
+        $blank = [$this->notice('2027-03-09 18:00', null), $this->notice('2027-03-09 18:01', null), $this->notice('2027-03-09 18:02', null)];
+        $c = $this->run_($scans, $blank, [$this->pickup('2027-03-10 17:00', 3)], [$this->settle($x, 'duplicate', true)])['chapters'][0];
+        $this->assertSame(['red', 2, 1], [$c['level'], $c['counts']['scanned'], $c['counts']['charged_gap']]);
+        $this->assertContains('resolved', $this->statuses($c), 'the row stays visible');
+        $c = $this->run_($scans, array_slice($blank, 1), [$this->pickup('2027-03-10 17:00', 2)], [$this->settle($x, 'duplicate', true)])['chapters'][0];
+        $this->assertSame('ok', $c['level']);
+
+        // on the notice of a pair it says nothing about the scan
+        [$s, $n] = $this->batch(1, '2027-03-10 18:00', 5);
+        $this->assertSame(1, $this->run_($s, $n, [], [$this->settle($n[0], 'duplicate')])['chapters'][0]['counts']['scanned']);
+    }
+
+    public function test_only_found_confirms_a_probable_pair(): void
+    {
+        $scan = $this->scan('2027-03-10 18:00', '1ZAAAA000012345678');
+        $notice = $this->notice('2027-03-09 18:00', '1ZBBBB999912345678');
+        foreach (['not_ours', 'duplicate', 'other'] as $reason) {
+            $c = $this->run_([$scan], [$notice], [], [$this->settle($scan, $reason, true)])['chapters'][0];
+            $this->assertSame(['red', ['missing', 'resolved']], [$c['level'], $this->statuses($c)], $reason);
+        }
+        $c = $this->run_([$scan], [$notice], [], [$this->settle($notice, 'with_po_box')])['chapters'][0];
+        $this->assertSame(['amber', ['resolved', 'unannounced']], [$c['level'], $this->statuses($c)]);
+        $c = $this->run_([$scan], [$notice], [], [$found = $this->settle($scan, 'found', true)])['chapters'][0];
+        $this->assertSame(['ok', ['resolved']], [$c['level'], $this->statuses($c)]);
+
+        // "it is ours", said of the lone scan before this notice was here, says nothing about the pair
+        $c = $this->run_([$scan], [['saved_at' => $found['at'] + 60] + $notice], [], [$found])['chapters'][0];
+        $this->assertSame([['probable'], null], [$this->statuses($c), $c['rows'][0]['resolution']]);
+    }
+
+    public function test_a_probable_row_carries_both_numbers(): void
+    {
+        $scan = $this->scan('2027-03-10 18:00', $this->ups(1), ['other_tracking' => ['1ZAAAA000012345678']]);
+        $row = $this->run_([$scan], [$this->notice('2027-03-09 18:00', '1ZBBBB999912345678')])['chapters'][0]['rows'][0];
+        $this->assertSame(['probable', '1ZBBBB999912345678', '1ZAAAA000012345678', $this->ups(1)],
+            [$row['status'], $row['notice']['tracking'], $row['scan']['tracking'], $row['tracking']], 'the number of the label that looks like it');
+    }
+
+    public function test_a_doubt_with_a_later_pickup_shows_in_both(): void
+    {
+        [$scans, $notices] = $this->batch(1, '2027-03-10 18:00');
+        $notices[] = $n = $this->notice('2027-03-09 18:00', '1ZBBBB999912345678');
+        $scans[] = $s = $this->scan('2027-03-17 18:00', '1ZAAAA000012345678');
+        [$a, $b] = $this->run_($scans, $notices)['chapters'];
+        $this->assertSame(['amber', 2, 1, 'amber', 1], [$a['level'], $a['counts']['announced'], $a['counts']['probable'], $b['level'], $b['counts']['probable']]);
+        $this->assertSame(["n{$n['id']}", $b['key']], [$a['rows'][0]['id'], $a['rows'][0]['late_chapter']]);
+        [$a, $b] = $this->run_($scans, $notices, [], [$this->settle($s, 'found', true)])['chapters'];
+        $this->assertSame(['ok', ['late', 'matched'], 'ok', ['resolved']], [$a['level'], $this->statuses($a), $b['level'], $this->statuses($b)]);
+    }
+
+    public function test_a_receipt_with_only_its_amount_counts_one_dollar_a_package(): void
+    {
+        [$scans, $notices] = $this->batch(2, '2027-03-10 18:00');
+        $go = fn (array $p) => $this->run_($scans, $notices, [$p + $this->pickup('2027-03-10 17:00')])['chapters'][0];
+        $c = $go(['charged_amount_cents' => 4200]);
+        $this->assertSame(['red', 42, 40, null, 42], [$c['level'], $c['counts']['charged'], $c['counts']['charged_gap'], $c['pickups'][0]['charged_count'], $c['pickups'][0]['charged_derived']]);
+        $this->assertNull($go(['charged_amount_cents' => 4250])['counts']['charged']);
+        $this->assertNull($go(['charged_amount_cents' => 4200, 'currency' => 'MXN'])['counts']['charged']);
+        $this->assertSame(2, $go(['charged_amount_cents' => 4200, 'charged_count' => 2])['counts']['charged']);
+    }
+
+    public function test_one_package_photographed_twice_counts_once(): void
+    {
+        $usps = '9400100000000000000017';
+        $scans = [
+            $this->scan('2027-03-10 18:00', null, ['barcodes' => [$this->ups(1), '420921731234']]), // number not read
+            $this->scan('2027-03-10 18:01', $this->ups(1), ['barcodes' => [$this->ups(1), '420921731234']]),
+            $this->scan('2027-03-10 18:02', $this->ups(2), ['barcodes' => [$this->ups(2), $usps, '420921731234']]),
+            $this->scan('2027-03-10 18:03', $usps, ['barcodes' => [$usps, '420921731234']]), // the label's other number
+        ];
+        $c = $this->run_($scans, [$this->notice('2027-03-09 18:00', $this->ups(1)), $this->notice('2027-03-09 18:00', $usps)], [$this->pickup('2027-03-10 17:00', 3)])['chapters'][0];
+        $this->assertSame([['duplicate_scan', 'duplicate_scan', 'matched', 'matched'], 2, 'red', 1, 2],
+            [$this->statuses($c), $c['counts']['scanned'], $c['level'], $c['counts']['charged_gap'], $c['counts']['duplicate']]);
+        $this->assertSame('c2', $c['rows'][1]['id'], 'the photo with a number stands for the package');
+        $this->assertSame('matched', $c['rows'][1]['status']);
+
+        // settled on either photo; the one a person called the extra never stands for it
+        $c = $this->run_($scans, [], [], [$this->settle($scans[1], 'duplicate', true), $this->settle($scans[3], 'not_ours', true)])['chapters'][0];
+        $this->assertSame([['duplicate_scan', 'duplicate_scan', 'resolved', 'unannounced'], 2], [$this->statuses($c), $c['counts']['scanned']]);
+    }
+
+    public function test_two_boxes_are_never_taken_for_one(): void
+    {
+        $scanned = fn (array ...$scans) => $this->run_($scans, [])['chapters'][0]['counts']['scanned'];
+        $t = '2027-03-10 18:00';
+        $this->assertSame(2, $scanned($this->scan($t, $this->ups(1), ['barcodes' => [$this->ups(1), $this->ups(2)]]), $this->scan($t, $this->ups(2), ['barcodes' => [$this->ups(2)]])), 'the neighbour is in the picture');
+        $this->assertSame(2, $scanned($this->scan($t, $this->ups(1), ['other_tracking' => [$this->ups(3)]]), $this->scan($t, $this->ups(2), ['other_tracking' => [$this->ups(3)]])), 'the master number of a shipment');
+        $this->assertSame(2, $scanned($this->scan($t, $this->ups(1), ['barcodes' => ['420921731234']]), $this->scan($t, $this->ups(2), ['barcodes' => ['420921731234']])), 'the same destination');
+        $this->assertSame(2, $scanned($this->scan($t, $this->ups(1), ['barcodes' => ['700000000012']]), $this->scan($t, null, ['barcodes' => ['700000000012']])), 'a product code');
+        $r = $this->run_([$this->scan($t, $this->ups(1)), $this->scan('2027-03-12 18:00', $this->ups(1))], []);
+        $this->assertSame([1, 1], array_map(fn ($c) => $c['counts']['scanned'], $r['chapters']), 'another pickup is another matter');
+    }
+
+    public function test_without_a_registered_pickup_the_last_three_hours_may_be_of_the_next(): void
+    {
+        [$scans, $notices] = $this->batch(1, '2027-03-10 18:00');
+        $notices[] = $this->notice('2027-03-10 16:00', $this->ups(5));
+        $of = fn (array $s, array $p = []) => $this->statuses($this->run_($s, $notices, $p)['chapters'][0]);
+        $this->assertSame(['matched', 'recent'], $of($scans));
+        $this->assertSame(['matched', 'missing'], $of($scans, [$this->pickup('2027-03-10 17:30')]), 'registered: one hour, as before');
+        $this->assertSame(['matched', 'missing'], $of([...$scans, $this->scan('2027-03-17 18:00', $this->ups(9))]), 'the next one did not bring it');
+    }
+
+    public function test_nothing_is_missing_while_san_diego_is_still_scanning(): void
+    {
+        [$scans, $notices] = $this->batch(40, '2027-03-10 18:00');
+        $half = array_slice($scans, 0, 5); // the last at 18:04
+        $pickup = [$this->pickup('2027-03-10 17:00', 40)];
+        $c = $this->run_($half, $notices, $pickup, now: '2027-03-10 18:33')['chapters'][0];
+        $this->assertSame(['to_scan', 'pending', 0, 5], [$c['state'], $c['level'], $c['counts']['missing'], $c['counts']['scanned']]);
+        $this->assertSame(['matched' => 5, 'waiting' => 35], array_count_values($this->statuses($c)));
+        $c = $this->run_($half, $notices, $pickup, now: '2027-03-10 18:34')['chapters'][0];
+        $this->assertSame(['closed', 'red', 35, 35], [$c['state'], $c['level'], $c['counts']['missing'], $c['counts']['charged_gap']]);
+    }
+
+    public function test_the_chapter_in_which_notices_began_says_nothing_about_unannounced_but_does_about_missing(): void
+    {
+        $scans = [$this->scan('2027-03-03 18:00', $this->ups(9)), ...($b = $this->batch(3, '2027-03-10 18:00'))[0]];
+        $go = fn (array $n, ?int $charged = null) => $this->run_($scans, $n, [$this->pickup('2027-03-10 17:00', $charged)], first: '2027-03-08 00:00')['chapters'][1];
+        $c = $go([$b[1][0]]);
+        $this->assertSame(['no_data', 0, ['matched', 'waiting', 'waiting']], [$c['level'], $c['counts']['unannounced'], $this->statuses($c)]);
+        $this->assertSame('red', $go([$b[1][0]], 5)['level']);
+        $c = $go([$b[1][0], $this->notice('2027-03-09 12:00', $this->ups(7))]);
+        $this->assertSame(['red', 'tracking', 1, 0], [$c['level'], $c['mode'], $c['counts']['missing'], $c['counts']['unannounced']]);
+    }
+
+    public function test_a_charge_a_person_explained_is_no_longer_red(): void
+    {
+        [$scans, $notices] = $this->batch(38, '2027-03-10 18:00');
+        $gone = [$this->notice('2027-03-09 18:00', $this->ups(50)), $this->notice('2027-03-09 18:00', $this->ups(51))];
+        $go = fn (array $res, array $p = []) => $this->run_($scans, [...$notices, ...$gone], [$p + $this->pickup('2027-03-10 17:00', 40)], $res)['chapters'][0];
+        $c = $go([$this->settle($gone[0], 'with_po_box'), $this->settle($gone[1], 'lost')]);
+        $this->assertSame(['ok', 40, 38, 0], [$c['level'], $c['counts']['charged'], $c['counts']['scanned'], $c['counts']['charged_gap']]);
+        $c = $go([$this->settle($gone[0], 'with_po_box'), $this->settle($gone[1], 'duplicate')]);
+        $this->assertSame(['red', 1], [$c['level'], $c['counts']['charged_gap']], 'a repeated notice does not explain a charge');
+
+        // no row behind it: settled on the pickup, for that many
+        $c = $this->run_($scans, $notices, [['gap_settled' => 2, 'gap_note' => 'x'] + $this->pickup('2027-03-10 17:00', 40)])['chapters'][0];
+        $this->assertSame(['ok', 0, 2], [$c['level'], $c['counts']['charged_gap'], $c['pickups'][0]['gap_settled']]);
+        $this->assertSame('red', $this->run_($scans, $notices, [['gap_settled' => 2] + $this->pickup('2027-03-10 17:00', 41)])['chapters'][0]['level']);
+    }
+
+    public function test_one_misread_character_is_offered_only_when_switched_on(): void
+    {
+        $scan = $this->scan('2027-03-10 18:00', '1ZTEST000012345678');
+        $go = fn (array $scans, array $notices, bool $on = true) => $this->statuses(MailboxReconciler::reconcile($scans, $notices, [], [], $this->at(self::NOW), 0, $on)['chapters'][0]);
+        $like = fn (string $t, string $at = '2027-03-09 18:00') => $this->notice($at, $t);
+        $this->assertSame(['missing', 'unannounced'], $go([$scan], [$like('1ZTEST000012345618')], false));
+        $this->assertSame(['probable'], $go([$scan], [$like('1ZTEST000012345618')]));
+        $this->assertSame(['missing', 'unannounced'], $go([$scan], [$like('1ZTEST000012345611')]), 'two characters');
+        $this->assertSame(['missing', 'unannounced'], $go([$scan], [$like('1ZTEST000012345618', '2027-02-20 18:00')]), 'over 14 days');
+        $this->assertSame(['missing', 'missing', 'unannounced'], $go([$scan], [$like('1ZTEST000012345618'), $like('1ZTEST000012345628')]), 'two it could be');
+        $this->assertSame(['matched', 'missing'], $go([$scan], [$like('1ZTEST000012345618'), $like('1ZTEST000012345678')]), 'the label has its own notice');
     }
 }

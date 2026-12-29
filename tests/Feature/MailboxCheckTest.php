@@ -73,7 +73,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
     private function upload(string $txt, array $extra = [])
     {
         return $this->actingAs($this->admin)->post('/admin/mailbox-check/import' . (isset($extra['dry_run']) ? '?dry_run=1' : ''),
-            ['file' => UploadedFile::fake()->createWithContent('chat.txt', $txt)] + $extra, ['Accept' => 'application/json']);
+            ['file' => UploadedFile::fake()->createWithContent('chat.txt', $txt)] + $extra + (isset($extra['dry_run']) ? [] : ['sender' => 'Test PO Box']), ['Accept' => 'application/json']);
     }
 
     // ---- reading -----------------------------------------------------------------------------
@@ -92,7 +92,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
             ->assertJsonCount(1, 'chapters')->assertJsonPath('chapters.0.key', "s{$s->id}")->assertJsonPath('chapters.0.level', 'red')
             ->assertJsonPath('chapters.0.scanned_by', 'Admin')->assertJsonPath('chapters.0.pickups.0.charged_amount_cents', 400)
             ->assertJsonPath('chapters.0.counts', ['announced' => 2, 'charged' => 4, 'scanned' => 2, 'matched' => 1, 'missing' => 1, 'unannounced' => 1,
-                'probable' => 0, 'late' => 0, 'duplicate' => 0, 'unreadable' => 0, 'resolved' => 0])
+                'probable' => 0, 'late' => 0, 'duplicate' => 0, 'unreadable' => 0, 'resolved' => 0, 'charged_gap' => 2, 'receipts_missing' => 0])
             ->assertJsonPath('open.counts.announced', 1)->assertJsonPath('last_notice_at', '2027-03-20T11:00:00Z')
             ->assertJsonPath('unresolved', ['missing' => 1, 'unannounced' => 1, 'charged_gap' => 2])->assertJsonPath('next_before', null);
         $this->assertArrayNotHasKey('rows', $r->json('chapters.0'));
@@ -250,12 +250,48 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $this->assertSame(0, MailboxNotice::whereNull('text')->count(), 'a blank copy never wipes the text');
     }
 
-    public function test_numbers_given_apart_and_in_the_text_are_one_package_each(): void
+    public function test_numbers_suite_picked_out_only_count_without_the_text_and_when_sure(): void
     {
-        $this->ingest([['message_id' => 'B', 'received_at' => '2027-03-30T10:00:00Z', 'text' => $this->ups(1), 'tracking_numbers' => [strtolower($this->ups(1)), 'ODD-FORMAT-0001']]])
-            ->assertExactJson(['created' => 2, 'updated' => 0]);
-        $this->assertSame([$this->ups(1), 'ODD-FORMAT-0001'], MailboxNotice::orderBy('id')->pluck('tracking_number')->all());
+        $at = ['received_at' => '2027-03-30T10:00:00Z'];
+        // with the text, only what we read in it
+        $this->ingest([['message_id' => 'B', 'text' => $this->ups(1), 'tracking_numbers' => [strtolower($this->ups(1)), 'ODD-FORMAT-0001', '123456789012']] + $at])
+            ->assertExactJson(['created' => 1, 'updated' => 0]);
+        // without it, never a bare number nor an unknown format
+        $this->ingest([['message_id' => 'C', 'tracking_numbers' => ['7919', '1234 5678 9012', '700000000012', '123456789012345', '12345678901234567890', 'ODD-FORMAT-0001', strtolower($this->ups(2))]] + $at,
+            ['message_id' => 'D', 'text' => '  ', 'tracking_numbers' => ['123456789012']] + $at])->assertExactJson(['created' => 2, 'updated' => 0]);
+        $this->assertSame(['B' => $this->ups(1), 'C' => $this->ups(2), 'D' => null], MailboxNotice::orderBy('id')->pluck('tracking_number', 'external_id')->all());
         $this->ingest([['message_id' => 'B2']])->assertUnprocessable();
+    }
+
+    public function test_when_the_text_arrives_it_replaces_what_suite_guessed(): void
+    {
+        $at = ['received_at' => '2027-03-30T10:00:00Z'];
+        $this->ingest([['message_id' => 'A', 'tracking_numbers' => [$this->ups(1), $this->ups(2), $this->ups(3)]] + $at, ['message_id' => 'B', 'tracking_numbers' => [$this->ups(4), $this->ups(5)]] + $at])
+            ->assertJson(['created' => 5]);
+        $full = [['message_id' => 'A', 'text' => "Package {$this->ups(2)} and {$this->ups(6)}"] + $at, ['message_id' => 'B', 'text' => 'we close early'] + $at];
+        $this->ingest($full)->assertOk();
+        $rows = fn () => MailboxNotice::orderBy('external_id')->pluck('tracking_number', 'external_id')->all();
+        $this->assertEqualsCanonicalizing([$this->ups(2), $this->ups(6), null], array_values($rows()));
+        $this->assertCount(3, $rows());
+        $before = $rows();
+        // again, with and without the words, in any mix
+        $this->ingest($full)->assertExactJson(['created' => 0, 'updated' => 0]);
+        $this->ingest([['message_id' => 'A', 'tracking_numbers' => [$this->ups(1)]] + $at])->assertExactJson(['created' => 0, 'updated' => 0]);
+        $this->ingest([['message_id' => 'A', 'text' => "Package {$this->ups(6)} and also {$this->ups(7)}"] + $at])->assertExactJson(['created' => 1, 'updated' => 0]);
+        $this->assertSame($before, array_intersect_key($rows(), $before));
+        // both copies in one call: the guess of the blank one does not count
+        $this->ingest([['message_id' => 'Z', 'tracking_numbers' => [$this->ups(8)]] + $at, ['message_id' => 'Z', 'text' => $this->ups(9)] + $at])->assertJson(['created' => 1]);
+        $this->assertSame($this->ups(9), MailboxNotice::firstWhere('external_id', 'Z')->tracking_number);
+    }
+
+    public function test_what_was_settled_on_a_blank_notice_is_open_again_once_it_has_a_number(): void
+    {
+        $this->ingest([['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:06Z'], ['message_id' => 'w4', 'received_at' => '2027-03-30T18:30:06Z']]);
+        foreach (['w1', 'w4'] as $id) MailboxResolution::create(['notice_id' => MailboxNotice::firstWhere('external_id', $id)->id, 'reason' => 'other']);
+        $this->upload($this->chat(), ['dry_run' => 1])->assertJsonPath('reopened', 1);
+        $this->assertSame(2, MailboxResolution::count());
+        $this->upload($this->chat())->assertOk()->assertJsonPath('reopened', 1);
+        $this->assertSame([MailboxNotice::firstWhere('external_id', 'w4')->id], MailboxResolution::pluck('notice_id')->all(), 'text without a number changes nothing');
     }
 
     private function chat(): string
@@ -278,6 +314,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $this->upload($this->chat())->assertOk()->assertJson(['created' => 0, 'updated' => 0]);
         $this->assertSame(5, MailboxNotice::count());
         $this->upload($this->chat(), ['sender' => 'Nobody'])->assertUnprocessable();
+        $this->upload($this->chat(), ['sender' => null])->assertUnprocessable()->assertJsonValidationErrors('sender');
         $this->upload('hello')->assertUnprocessable();
         $this->upload("PK\x03\x04 zip")->assertUnprocessable();
     }
@@ -288,7 +325,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
             ['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:06Z'], ['message_id' => 'w2', 'received_at' => '2027-03-30T17:00:42Z'],
             ['message_id' => 'w3', 'received_at' => '2027-03-30T18:00:03Z'], ['message_id' => 'w9', 'received_at' => '2027-03-30T23:00:00Z'],
         ])->assertJson(['created' => 4]);
-        $this->upload($this->chat())->assertOk()->assertJson(['created' => 2, 'updated' => 3]); // the second package of w3, and the message Suite never saw
+        $this->upload($this->chat())->assertOk()->assertJson(['created' => 2, 'updated' => 3, 'filled' => 3, 'left_blank' => 0, 'warning' => null]); // w9 is after the export's last day; the second package of w3, and the message Suite never saw
         $this->assertSame([$this->ups(1), $this->ups(2)], [MailboxNotice::firstWhere('external_id', 'w1')->tracking_number, MailboxNotice::firstWhere('external_id', 'w2')->tracking_number]);
         $this->assertSame([$this->ups(3), $this->ups(4)], MailboxNotice::where('external_id', 'like', 'w3#%')->orderBy('external_id')->pluck('tracking_number')->all());
         $this->assertNull(MailboxNotice::firstWhere('external_id', 'w9')->text);
@@ -307,6 +344,150 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $this->assertSame(2, MailboxNotice::where('source', 'whatsapp')->where('external_id', 'like', 'w3#%')->count());
         $this->ingest([['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:06Z']])->assertExactJson(['created' => 0, 'updated' => 0]);
         $this->upload($this->chat())->assertOk()->assertJson(['created' => 0, 'updated' => 0]);
+    }
+
+    /** An iOS (seconds) or Android (minutes) export of [[UTC time, text], ...]. */
+    private function export(array $messages, bool $seconds, string $sender = 'Test PO Box'): string
+    {
+        return implode("\n", array_map(function ($m) use ($seconds, $sender) {
+            $t = Carbon::createFromTimestampUTC($m[0])->setTimezone('America/Los_Angeles');
+
+            return $seconds ? $t->format('[n/j/y, g:i:s A]') . " {$sender}: {$m[1]}" : $t->format('n/j/y, g:i A') . " - {$sender}: {$m[1]}";
+        }, $messages));
+    }
+
+    public function test_a_second_of_skew_does_not_shift_the_texts(): void
+    {
+        $this->ingest([['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:39Z'], ['message_id' => 'w2', 'received_at' => '2027-03-30T17:01:45Z']]);
+        $t = strtotime('2027-03-30T17:00:40Z');
+        $this->upload($this->export([[$t, "Package {$this->ups(1)}"], [$t + 66, "Package {$this->ups(2)}"]], true))->assertJson(['created' => 0, 'filled' => 2, 'left_blank' => 0]);
+        $this->assertSame(['w1' => $this->ups(1), 'w2' => $this->ups(2)], MailboxNotice::pluck('tracking_number', 'external_id')->all());
+    }
+
+    /** 60 bursts of 12 packages, 1 to 20 s apart: [rows wrong or blank, twins, blanks left]. */
+    private function bursts(bool $seconds, int $skew, int $lostInSuite, int $lostInExport): array
+    {
+        MailboxNotice::query()->delete();
+        mt_srand(7);
+        [$suite, $chat, $truth] = [[], [], []];
+        for ($b = $n = 0; $b < 60; $b++) {
+            $t = strtotime('2027-03-01T18:00:00Z') + $b * 7200 + mt_rand(0, 59);
+            [$noSuite, $noChat] = [$b % 3 === 0 && $lostInSuite ? mt_rand(0, 11) : -1, $b % 3 === 1 && $lostInExport ? mt_rand(0, 11) : -1];
+            for ($i = 0; $i < 12; $i++, $n++) {
+                $t += mt_rand(5, 20);
+                if ($i !== $noSuite) $suite[] = ['message_id' => "w{$n}", 'received_at' => gmdate('Y-m-d\TH:i:s\Z', $t + mt_rand(-$skew, $skew))];
+                if ($i !== $noChat) $chat[] = [$t, 'Package ' . ($truth["w{$n}"] = $this->ups($n + 1))];
+            }
+        }
+        foreach (array_chunk($suite, 400) as $part) $this->ingest($part)->assertOk();
+        $created = $this->upload($this->export($chat, $seconds))->assertOk()->json('created');
+        $rows = MailboxNotice::where('source', 'whatsapp')->get();
+        $this->assertSame(count(array_unique(array_filter(MailboxNotice::pluck('tracking_number')->all()))), MailboxNotice::whereNotNull('tracking_number')->count(), 'every package once');
+        $this->assertSame(count($chat), MailboxNotice::whereNotNull('tracking_number')->count(), 'and none lost');
+        $wrong = $rows->filter(fn ($r) => $r->tracking_number !== ($truth[$r->external_id] ?? null))->count();
+
+        // Suite sends everything again, now with its words: still every package once, each on its own message
+        foreach ($suite as &$m) $m['text'] = isset($truth[$m['message_id']]) ? 'Package ' . $truth[$m['message_id']] : 'Package';
+        unset($m);
+        foreach (array_chunk($suite, 400) as $part) $this->ingest($part)->assertOk();
+        $this->assertSame(count($chat), MailboxNotice::whereNotNull('tracking_number')->count(), 're-sent: nothing twice');
+        // a message only Suite has may keep the place of one only the export has; every other is on its own
+        $astray = MailboxNotice::where('source', 'whatsapp')->get()->filter(fn ($r) => $r->tracking_number !== ($truth[$r->external_id] ?? null))->count();
+        $this->assertLessThanOrEqual($seconds ? 0 : $lostInExport * 20, $astray);
+        $this->assertSame(0, $this->upload($this->export($chat, $seconds))->json('created'), 'imported again: nothing new');
+
+        return [$wrong, $created, $rows->whereNull('text')->count()];
+    }
+
+    public function test_bursts_pair_one_to_one_with_skew_and_with_messages_missing(): void
+    {
+        $this->assertSame([0, 0, 0], $this->bursts(true, 0, 0, 0));
+        $this->assertSame([0, 0, 0], $this->bursts(true, 2, 0, 0));
+        $this->assertSame([0, 20, 0], $this->bursts(true, 2, 1, 0));
+        $this->assertSame([0, 0, 20], $this->bursts(true, 2, 0, 1));
+        $this->assertSame([0, 0, 0], $this->bursts(false, 0, 0, 0));
+        $this->assertSame([0, 0, 0], $this->bursts(false, 2, 0, 0));
+        // minutes only: which one of a minute is missing cannot be known, but no package is lost or doubled
+        [$wrong, $twins, $blank] = $this->bursts(false, 0, 1, 1);
+        fwrite(STDERR, "\n[mailbox] minute-only export, 20 messages missing on each side: {$wrong} of 700 rows on a neighbour, {$twins} created, {$blank} blank\n");
+        $this->assertSame([20, 20], [$twins, $blank]);
+    }
+
+    public function test_an_export_of_another_time_zone_is_noticed(): void
+    {
+        $this->ingest([['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:10Z'], ['message_id' => 'w2', 'received_at' => '2027-03-30T17:20:10Z']]);
+        $t = strtotime('2027-03-30T18:00:10Z');
+        $txt = $this->export([[$t, $this->ups(1)], [$t + 1200, $this->ups(2)]], true);
+        $this->upload($txt, ['dry_run' => 1])->assertJson(['created' => 2, 'filled' => 0])->assertJsonPath('warning.code', 'time_zone')->assertJsonPath('warning.shift_hours', -1);
+        $this->upload($txt, ['dry_run' => 1, 'tz' => 'America/Denver'])->assertJson(['created' => 0, 'filled' => 2, 'warning' => null]);
+    }
+
+    public function test_the_blank_notices_an_export_does_not_cover_are_counted(): void
+    {
+        $this->ingest(array_map(fn ($i) => ['message_id' => "w{$i}", 'received_at' => "2027-03-30T1{$i}:00:10Z"], range(1, 5)));
+        $t = strtotime('2027-03-30T11:00:10Z');
+        $this->upload($this->export([[$t, $this->ups(1)], [$t + 4 * 3600, $this->ups(2)]], true), ['dry_run' => 1])->assertJson(['created' => 0, 'filled' => 2, 'left_blank' => 3]);
+    }
+
+    public function test_the_po_box_on_file_is_suggested_and_a_person_confirms(): void
+    {
+        $t = strtotime('2027-03-30T11:00:00Z');
+        $chat = fn (string $box) => $this->export([[$t, 'you have a package'], [$t + 60, 'another package']], true, $box) . "\n" . $this->export([[$t + 90, "Do you have {$this->ups(1)} and {$this->ups(2)}?"]], true, 'Boxly');
+        $this->upload($chat('Test PO Box'), ['dry_run' => 1])->assertJson(['sender' => 'Boxly', 'sender_known' => false]);
+        config(['mailbox.senders' => ['+1 (555) 010-0199', 'test po box']]);
+        $this->upload($chat('Test PO Box'), ['dry_run' => 1])->assertJson(['sender' => 'Test PO Box', 'sender_known' => true, 'created' => 2]);
+        $this->upload($chat('+1 555-010-0199'), ['dry_run' => 1])->assertJson(['sender' => '+1 555-010-0199', 'sender_known' => true]);
+        $this->upload($chat('Test PO Box'), ['sender' => null])->assertUnprocessable();
+    }
+
+    public function test_a_long_chat_over_blank_notices_is_quick(): void
+    {
+        $t = strtotime('2027-03-20T00:00:00Z');
+        [$rows, $chat] = [[], []];
+        for ($i = 0; $i < 2000; $i++) {
+            $rows[] = ['source' => 'whatsapp', 'external_id' => "w{$i}", 'received_at' => gmdate('Y-m-d H:i:s', $t + $i * 25)];
+            $chat[] = [$t + $i * 25, "Package {$this->ups($i + 1)}"];
+        }
+        foreach (array_chunk($rows, 200) as $c) DB::table('mailbox_notices')->insert($c);
+        foreach (['fill', 'again'] as $what) {
+            $s = microtime(true);
+            $this->upload($this->export($chat, false))->assertOk()->assertJson(['created' => 0, 'filled' => $what === 'fill' ? 2000 : 0]);
+            fwrite(STDERR, sprintf("\n[mailbox] import of 2000 over 2000 (%s): %d ms\n", $what, $ms = (microtime(true) - $s) * 1000));
+            $this->assertLessThan(8000, $ms);
+        }
+        $this->assertSame($this->ups(1500), MailboxNotice::firstWhere('external_id', 'w1499')->tracking_number);
+    }
+
+    public function test_a_charge_gap_is_settled_on_the_pickup_with_a_reason(): void
+    {
+        $this->notice('2027-03-29 10:00:00', $this->ups(1));
+        $this->scan('2027-03-30 18:00:00', $this->ups(1));
+        $id = $this->actingAs($this->admin)->postJson('/admin/mailbox-check/pickups', ['picked_up_at' => '2027-03-30T17:00:00Z', 'charged_count' => 3])->json('pickup.id');
+        $this->getJson('/admin/mailbox-check')->assertJsonPath('unresolved.charged_gap', 2)->assertJsonPath('chapters.0.level', 'red');
+        $this->putJson("/admin/mailbox-check/pickups/{$id}", ['gap_settled' => 2])->assertUnprocessable();
+        $this->putJson("/admin/mailbox-check/pickups/{$id}", ['gap_settled' => 2, 'gap_note' => 'they charged twice'])->assertOk()->assertJsonPath('pickup.gap_note', 'they charged twice');
+        $this->getJson('/admin/mailbox-check')->assertJsonPath('unresolved.charged_gap', 0)->assertJsonPath('chapters.0.level', 'ok')->assertJsonPath('chapters.0.pickups.0.gap_settled', 2);
+    }
+
+    public function test_the_flags_wait_for_the_scanning_and_list_a_doubt_once(): void
+    {
+        $this->notice('2027-03-29 10:00:00', $this->ups(1));
+        $this->notice('2027-03-20 10:00:00', '1ZBBBB999912345678');
+        $this->scan('2027-03-22 18:00:00', $this->ups(5), []);
+        $late = $this->scan('2027-03-29 18:00:00', '1ZAAAA000012345678');
+        $this->notice('2027-03-20 11:00:00', $this->ups(5));
+        $this->scan('2027-03-31 19:50:00', $this->ups(6)); // ten minutes ago
+        $flags = $this->actingAs($this->admin)->getJson('/admin/mailbox-check/flags')->json('rows');
+        $this->assertSame([["n1", 'missing'], ["c{$late->id}", 'probable']], array_map(fn ($r) => [$r['id'], $r['status']], $flags));
+        $this->assertSame('1ZBBBB999912345678', $flags[1]['notice']['tracking']);
+        // confirmed twice in a row: the second time is what counts, even with the same words
+        $this->postJson('/admin/mailbox-check/resolutions', ['label_scan_id' => $late->id, 'reason' => 'found'])->assertCreated();
+        Carbon::setTestNow(now()->addHour());
+        MailboxNotice::where('tracking_number', '1ZBBBB999912345678')->first()->touch();
+        $probable = fn () => count(array_filter($this->getJson('/admin/mailbox-check/flags')->json('rows'), fn ($r) => $r['status'] === 'probable'));
+        $this->assertSame(1, $probable());
+        $this->postJson('/admin/mailbox-check/resolutions', ['label_scan_id' => $late->id, 'reason' => 'found'])->assertCreated();
+        $this->assertSame(0, $probable());
     }
 
     public function test_a_long_history_is_quick(): void

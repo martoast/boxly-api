@@ -21,6 +21,7 @@ return new class extends Migration
             $table->string('tracking_number', 100)->nullable()->index(); // normalised, see MailboxNoticeText::key
             $table->string('carrier', 40)->nullable();
             $table->text('text')->nullable();
+            $table->boolean('text_from_export')->default(false); // paired by its time, so Suite's own words may still move it to a neighbour
             $table->text('media_url')->nullable();
             $table->string('raw_type', 40)->nullable();
             $table->unique(['source', 'external_id']);
