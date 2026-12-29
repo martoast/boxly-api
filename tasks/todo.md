@@ -48,3 +48,15 @@ chat and tapping Finalizar re-adds that chat's lines at checkout (the quote adds
 - [x] Tests: Alex's jacket Black→White, same colour unchanged, colour change, "5 Inch" untouched, no colour untouched; summary line keys + photo
 ### Review
 - One place (the cart API) fixes the name for the chat, the box, the purchase request and the invoice. Full suite 453 OK.
+
+# Guided PO box pickup, API part (2026-12-29) — branch pickup-rails
+- [x] mailbox_visits + label_scans.visit_id / scan_key (migration 2026_12_29_020000)
+- [x] /admin|employee/mailbox-check/visits: current, start (join / alone), step, finish; closes itself after 12 h
+- [x] Labels carry their visit; the same upload sent again is one package; the likely customers come with the match and the saved label
+- [x] GET label-scans/customers: [[id, name, city]] for searching on the phone
+- [x] Reconciler and alerts use visits when there are any
+- [x] Setting MAILBOX_RAILS: empty = off (default), admins, on
+
+## Review
+- App\Services\MailboxVisits only records the steps; whether a pickup adds up is still MailboxReconciler's. Nothing changes without visits.
+- Tests: tests/Feature/MailboxVisitsTest.php (SQLite and MySQL 8), 3 more in tests/Unit/MailboxReconcilerTest.php.

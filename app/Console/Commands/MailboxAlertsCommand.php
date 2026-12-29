@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\MailboxAlerts;
+use App\Services\MailboxVisits;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Schema;
 
@@ -16,6 +17,7 @@ class MailboxAlertsCommand extends Command
     public function handle(MailboxAlerts $alerts): int
     {
         $dry = (bool) $this->option('dry-run');
+        if (! $dry && MailboxVisits::ready()) app(MailboxVisits::class)->closeOld(); // a guided pickup nobody finished
         if (! config('mailbox.alert_email') && ! $dry) return self::SUCCESS;
         if (! Schema::hasTable('mailbox_alerts')) return self::SUCCESS; // deployed a moment before its migration
 

@@ -6,10 +6,13 @@ use App\Http\Controllers\Controller;
 use App\Models\LabelScan;
 use App\Models\MailboxPickup;
 use App\Models\MailboxResolution;
+use App\Models\MailboxVisit;
 use App\Models\User;
+use App\Services\MailboxAlerts;
 use App\Services\MailboxNoticeStore;
 use App\Services\MailboxNoticeText;
 use App\Services\MailboxReconciler;
+use App\Services\MailboxVisits;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controllers\HasMiddleware;
 use Illuminate\Support\Carbon;
@@ -76,6 +79,7 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
         abort_if(! empty($data['gap_settled']) && trim($data['gap_note'] ?? '') === '', 422, 'Say why in gap_note.');
         $data['picked_up_at'] = Carbon::parse($data['picked_up_at'])->utc();
         $pickup = MailboxPickup::create($data + ['source' => 'manual', 'created_by' => $request->user()->id]);
+        (new MailboxVisits())->link($pickup);
 
         return response()->json(['pickup' => $this->pickup($pickup)], 201);
     }
@@ -99,6 +103,7 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
             $data['picked_up_at'] = Carbon::parse($data['picked_up_at'])->utc();
         }
         $pickup->update($data);
+        (new MailboxVisits())->link($pickup);
 
         return response()->json(['pickup' => $this->pickup($pickup)]);
     }
@@ -271,6 +276,7 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
                 $pickup->fill(['external_id' => $id, 'source' => 'receipt', 'picked_up_at' => $at, 'charged_count' => $count, 'charged_amount_cents' => $fee, 'currency' => 'USD']);
                 $done[$new ? 'created' : ($pickup->isDirty() ? 'updated' : 'unchanged')]++;
                 $pickup->save();
+                (new MailboxVisits())->link($pickup);
             }
         });
 
@@ -283,6 +289,94 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
         $candidates = array_filter($candidates, fn ($t) => ! preg_match('/^(?:\d{12}|\d{15}|\d{20})$/', preg_replace('/[^0-9A-Za-z]/', '', $t)));
 
         return array_values(array_filter(array_map(fn ($t) => MailboxNoticeText::trackingNumbers($t)[0] ?? null, $candidates)));
+    }
+
+    // ---- the guided pickup (App\Services\MailboxVisits) --------------------------------------------
+
+    /**
+     * The guided pickup, all its first screen needs: `enabled` (the setting is on for this person: it is their start page), `visit` (the one
+     * they are in, with the step to come back to and `to_ask`, their labels nobody said whose they are), `others` (open ones of other
+     * people: "Mau is already on it. Join?", and the admin's live card) and `waiting` {state: some | none | stopped, count, numbers}: how
+     * many packages to ask for; null once scanning. Query: waiting=0 leaves it out (for asking every few seconds).
+     */
+    public function visit(Request $request, MailboxVisits $visits, MailboxReconciler $check)
+    {
+        $user = $request->user();
+        if (! MailboxVisits::ready()) return response()->json(['enabled' => false, 'visit' => null, 'others' => [], 'waiting' => null]);
+        [$mine, $others] = $visits->open($user);
+
+        return response()->json([
+            'enabled' => MailboxVisits::enabled($user),
+            'visit'   => $mine ? $visits->show($mine, $user) : null,
+            'others'  => array_map(fn ($v) => $visits->show($v), $others),
+            'waiting' => $request->input('waiting') === '0' || $mine?->scanning_at ? null : $check->waiting(),
+        ]);
+    }
+
+    /**
+     * Start a pickup. The number to ask for is counted now (`visit.expected`; null when the notices stopped). Already in one: that one comes
+     * back. Somebody else in one: 409 with `others`; send join=<id> to do it together, or alone=1 for another one.
+     */
+    public function startVisit(Request $request, MailboxVisits $visits, MailboxReconciler $check)
+    {
+        $data = $request->validate(['join' => 'nullable|integer', 'alone' => 'nullable|boolean']);
+        $user = $request->user();
+        abort_unless(MailboxVisits::ready(), 503, 'Not ready yet. Try again in a minute.');
+        [$mine, $others] = $visits->open($user);
+        $join = $data['join'] ?? null;
+        $alone = (bool) ($data['alone'] ?? false);
+        if (! $mine) {
+            abort_unless(MailboxVisits::enabled($user), 403, 'The guided pickup is off.');
+            // the number takes a moment: only when there is one to start
+            $new = ! $join && (! $others || $alone);
+            $mine = $visits->start($user, $new ? $check->waiting()['count'] : null, $join, $alone);
+        }
+        if (! $mine) return response()->json(['message' => 'Somebody is already on it.', 'others' => array_map(fn ($v) => $visits->show($v), $visits->open($user)[1])], 409);
+
+        return response()->json(['visit' => $visits->show($mine, $user)], $mine->wasRecentlyCreated ? 201 : 200);
+    }
+
+    /**
+     * One step of a pickup, saved as it happens: counted (how many he has), clerk_answer (all | rest_given | not_there), scanning=1 (the
+     * camera is on). Can be repeated; once scanning, what was answered stays.
+     */
+    public function stepVisit(Request $request, MailboxVisit $visit, MailboxVisits $visits)
+    {
+        $this->mine($request, $visit);
+
+        return response()->json(['visit' => $visits->show($visits->step($visit, $request->validate(self::STEP)), $request->user())]);
+    }
+
+    /**
+     * The pickup is over. What was counted and not scanned is `left_count` (result left | complete), and the team is told at once.
+     * pending: labels still waiting on the phone for a signal, not missing. Repeating it changes nothing.
+     */
+    public function finishVisit(Request $request, MailboxVisit $visit, MailboxVisits $visits)
+    {
+        $this->mine($request, $visit);
+        $data = $request->validate(self::STEP + ['pending' => 'nullable|integer|min:0|max:5000']);
+        $wasOpen = ! $visit->finished_at;
+        $visit = $visits->finish($visit, $data, (int) ($data['pending'] ?? 0));
+        if ($wasOpen && $visit->left_count > 0) {
+            // after the answer: he does not wait for a mail. If it fails, the command says it within 10 minutes
+            \Illuminate\Support\defer(function () {
+                try {
+                    app(MailboxAlerts::class)->tellNow();
+                } catch (\Throwable $e) {
+                    \Illuminate\Support\Facades\Log::error('mailbox visit: the alert waits for the command', ['error' => $e->getMessage()]);
+                }
+            });
+        }
+
+        return response()->json(['visit' => $visits->show($visit, $request->user())]);
+    }
+
+    private const STEP = ['counted' => 'nullable|integer|min:0|max:5000', 'clerk_answer' => 'nullable|in:all,rest_given,not_there', 'scanning' => 'nullable|boolean'];
+
+    /** A pickup is of the people in it; an admin can close any. */
+    private function mine(Request $request, MailboxVisit $visit): void
+    {
+        abort_unless($request->user()->isAdmin() || in_array($request->user()->id, $visit->people, true), 403, 'Join this pickup first.');
     }
 
     private function pickup(MailboxPickup $p): array
