@@ -40,6 +40,7 @@ use App\Http\Controllers\Admin\AdminPurchasedProductController;
 use App\Http\Controllers\Admin\AdminTokenController;
 use App\Http\Controllers\Admin\AdminDropOffReceiptController;
 use App\Http\Controllers\Admin\AdminLabelScanController;
+use App\Http\Controllers\Admin\AdminMailboxCheckController;
 
 /*
 |--------------------------------------------------------------------------
@@ -176,6 +177,9 @@ Route::post('/live-shopping/webhook', [\App\Http\Controllers\LiveShoppingWebhook
 // THE 5 PM ARRIVAL WHATSAPP (Suite, 2026-11-25): the day's San Diego arrivals grouped by customer. Its own token ability
 // ('label-scans:arrivals') or an admin; outside the group below so a limited token reaches this and nothing else.
 Route::middleware(['auth:sanctum', 'arrivals.reader'])->get('/label-scans/arrivals', [AdminLabelScanController::class, 'arrivals']);
+
+// PO BOX NOTICES (Suite, 2026-12-28): its own token ability ('mailbox:ingest') or an admin; outside the group below for the same reason.
+Route::middleware(['auth:sanctum', 'mailbox.ingest'])->post('/admin/mailbox-check/notices/ingest', [AdminMailboxCheckController::class, 'ingest']);
 
 // Every route below takes a full token or a session only (a limited token is refused: FullAccessToken).
 Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
@@ -632,6 +636,19 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::delete('/{labelScan}', [AdminLabelScanController::class, 'destroy']);
         });
 
+        // PO box check ("Cuadre del buzón") — what the PO box announced and charged against what San Diego scanned. Mirrored under /employee.
+        Route::prefix('mailbox-check')->group(function () {
+            Route::get('/', [AdminMailboxCheckController::class, 'index']);
+            Route::get('/flags', [AdminMailboxCheckController::class, 'flags']);
+            Route::post('/pickups', [AdminMailboxCheckController::class, 'storePickup']);
+            Route::put('/pickups/{pickup}', [AdminMailboxCheckController::class, 'updatePickup']);
+            Route::delete('/pickups/{pickup}', [AdminMailboxCheckController::class, 'destroyPickup']);
+            Route::post('/resolutions', [AdminMailboxCheckController::class, 'storeResolution']);
+            Route::delete('/resolutions/{resolution}', [AdminMailboxCheckController::class, 'destroyResolution']);
+            Route::post('/import', [AdminMailboxCheckController::class, 'import']);
+            Route::get('/{key}', [AdminMailboxCheckController::class, 'show'])->where('key', 'open|[sp][0-9]+');
+        });
+
         // Drop-off receipts — proof we received something handed over in person.
         // Mirrored under /employee below so Mau can create them at the warehouse.
         Route::prefix('drop-off-receipts')->group(function () {
@@ -715,6 +732,18 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::get('/reader-model/{name}', [AdminLabelScanController::class, 'readerModel']);
             Route::post('/{labelScan}/candidates', [AdminLabelScanController::class, 'candidates']);
             Route::delete('/{labelScan}', [AdminLabelScanController::class, 'destroy']);
+        });
+
+        // PO box check ("Cuadre del buzón") — what the PO box announced and charged against what San Diego scanned. Same controller as /admin/mailbox-check.
+        Route::prefix('mailbox-check')->group(function () {
+            Route::get('/', [AdminMailboxCheckController::class, 'index']);
+            Route::get('/flags', [AdminMailboxCheckController::class, 'flags']);
+            Route::post('/pickups', [AdminMailboxCheckController::class, 'storePickup']);
+            Route::put('/pickups/{pickup}', [AdminMailboxCheckController::class, 'updatePickup']);
+            Route::delete('/pickups/{pickup}', [AdminMailboxCheckController::class, 'destroyPickup']);
+            Route::post('/resolutions', [AdminMailboxCheckController::class, 'storeResolution']);
+            Route::delete('/resolutions/{resolution}', [AdminMailboxCheckController::class, 'destroyResolution']);
+            Route::get('/{key}', [AdminMailboxCheckController::class, 'show'])->where('key', 'open|[sp][0-9]+');
         });
 
         // Drop-off receipts — same controller as /admin/drop-off-receipts.

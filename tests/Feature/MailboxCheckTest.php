@@ -1,0 +1,330 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\LabelScan;
+use App\Models\MailboxNotice;
+use App\Models\MailboxPickup;
+use App\Models\MailboxResolution;
+use App\Models\User;
+use App\Services\MailboxReconciler;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Tests\LiveShoppingTestCase;
+
+/**
+ * /admin|employee/mailbox-check: the PO box check over HTTP. The rules themselves: tests/Unit/MailboxReconcilerTest.php.
+ *
+ *   vendor/bin/phpunit tests/Feature/MailboxCheckTest.php
+ */
+class MailboxCheckTest extends LiveShoppingTestCase
+{
+    private User $admin;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        foreach (['2026_04_29_000007_add_team_to_users.php', '2026_04_30_000000_create_personal_access_tokens_table.php', '2026_10_07_000000_create_label_scans_table.php',
+            '2026_10_09_000000_add_warehouse_locations.php', '2026_12_28_000000_create_mailbox_notices_table.php', '2026_12_28_010000_create_mailbox_pickups_table.php',
+            '2026_12_28_020000_create_mailbox_resolutions_table.php'] as $m) {
+            $this->artisan('migrate', ['--path' => "database/migrations/{$m}", '--force' => true]);
+        }
+        if (DB::getDriverName() === 'sqlite') DB::statement('PRAGMA ignore_check_constraints = ON'); // the test schema's role column predates 'employee'
+        $this->admin = User::factory()->createQuietly(['role' => 'admin', 'name' => 'Admin']);
+        Carbon::setTestNow('2027-03-31 20:00:00');
+    }
+
+    protected function tearDown(): void
+    {
+        Carbon::setTestNow();
+        parent::tearDown();
+    }
+
+    private function employee(?string $location): User
+    {
+        return User::factory()->createQuietly(['role' => 'employee', 'team' => 'warehouse', 'warehouse_location' => $location]);
+    }
+
+    private function ups(int $n): string
+    {
+        return '1ZTEST' . str_pad((string) ($n * 7919), 12, '0', STR_PAD_LEFT);
+    }
+
+    private function scan(string $at, ?string $tracking, array $extra = []): LabelScan
+    {
+        $scan = new LabelScan($extra + ['location' => 'san_diego', 'tracking_number' => $tracking, 'created_by' => $this->admin->id]);
+        $scan->created_at = $scan->updated_at = $at;
+        $scan->save();
+
+        return $scan;
+    }
+
+    private function notice(string $at, ?string $tracking): MailboxNotice
+    {
+        return MailboxNotice::create(['source' => 'manual', 'external_id' => uniqid('', true), 'received_at' => $at, 'tracking_number' => $tracking]);
+    }
+
+    private function ingest(array $messages)
+    {
+        return $this->actingAs($this->admin)->postJson('/admin/mailbox-check/notices/ingest', ['messages' => $messages]);
+    }
+
+    private function upload(string $txt, array $extra = [])
+    {
+        return $this->actingAs($this->admin)->post('/admin/mailbox-check/import' . (isset($extra['dry_run']) ? '?dry_run=1' : ''),
+            ['file' => UploadedFile::fake()->createWithContent('chat.txt', $txt)] + $extra, ['Accept' => 'application/json']);
+    }
+
+    // ---- reading -----------------------------------------------------------------------------
+
+    public function test_the_overview_a_chapter_and_the_flags(): void
+    {
+        $this->notice('2027-03-01 10:00:00', $this->ups(1));
+        $gone = $this->notice('2027-03-01 11:00:00', $this->ups(2));
+        $this->notice('2027-03-20 11:00:00', $this->ups(3));
+        $s = $this->scan('2027-03-02 18:00:00', $this->ups(1), ['recipient_name' => 'Test Person', 'image_url' => 'https://img.test/1.jpg', 'barcodes' => ['x']]);
+        $extra = $this->scan('2027-03-02 18:05:00', $this->ups(9));
+        $this->scan('2027-03-02 18:06:00', $this->ups(2), ['location' => 'tijuana']); // the other warehouse never counts
+        MailboxPickup::create(['picked_up_at' => '2027-03-02 17:00:00', 'charged_count' => 4, 'charged_amount_cents' => 400]);
+
+        $r = $this->actingAs($this->admin)->getJson('/admin/mailbox-check')->assertOk()
+            ->assertJsonCount(1, 'chapters')->assertJsonPath('chapters.0.key', "s{$s->id}")->assertJsonPath('chapters.0.level', 'red')
+            ->assertJsonPath('chapters.0.scanned_by', 'Admin')->assertJsonPath('chapters.0.pickups.0.charged_amount_cents', 400)
+            ->assertJsonPath('chapters.0.counts', ['announced' => 2, 'charged' => 4, 'scanned' => 2, 'matched' => 1, 'missing' => 1, 'unannounced' => 1,
+                'probable' => 0, 'late' => 0, 'duplicate' => 0, 'unreadable' => 0, 'resolved' => 0])
+            ->assertJsonPath('open.counts.announced', 1)->assertJsonPath('last_notice_at', '2027-03-20T11:00:00Z')
+            ->assertJsonPath('unresolved', ['missing' => 1, 'unannounced' => 1, 'charged_gap' => 2])->assertJsonPath('next_before', null);
+        $this->assertArrayNotHasKey('rows', $r->json('chapters.0'));
+
+        $this->getJson("/admin/mailbox-check/s{$s->id}")->assertOk()->assertJsonCount(3, 'rows')->assertJsonPath('chapter.key', "s{$s->id}")
+            ->assertJsonFragment(['id' => "c{$s->id}", 'status' => 'matched', 'recipient_name' => 'Test Person', 'image_url' => 'https://img.test/1.jpg']);
+        $this->getJson("/admin/mailbox-check/s{$extra->id}")->assertOk()->assertJsonPath('chapter.key', "s{$s->id}");
+        $this->getJson('/admin/mailbox-check/open')->assertOk()->assertJsonPath('rows.0.status', 'waiting');
+        $flags = $this->getJson('/admin/mailbox-check/flags')->assertOk()->json('rows');
+        $this->assertEqualsCanonicalizing(["n{$gone->id}", "c{$extra->id}"], array_column($flags, 'id'));
+        $this->getJson('/admin/mailbox-check/s99999')->assertNotFound();
+        $this->getJson('/admin/mailbox-check/whatever')->assertNotFound();
+    }
+
+    public function test_a_pickup_key_still_opens_its_chapter_once_it_is_scanned(): void
+    {
+        $id = $this->actingAs($this->admin)->postJson('/admin/mailbox-check/pickups', ['picked_up_at' => '2027-03-31T10:00:00-07:00', 'charged_count' => 1])
+            ->assertCreated()->assertJsonPath('pickup.picked_up_at', '2027-03-31T17:00:00Z')->json('pickup.id');
+        $this->getJson("/admin/mailbox-check/p{$id}")->assertOk()->assertJsonPath('chapter.state', 'to_scan')->assertJsonPath('chapter.level', 'pending');
+        $s = $this->scan('2027-03-31 19:00:00', $this->ups(1));
+        $this->getJson("/admin/mailbox-check/p{$id}")->assertOk()->assertJsonPath('chapter.key', "s{$s->id}");
+    }
+
+    public function test_the_history_pages_through_every_chapter_once_even_across_a_quiet_year(): void
+    {
+        $keys = [];
+        foreach (['2025-11-01', '2026-12-01', '2027-01-05', '2027-02-10', '2027-03-01', '2027-03-08', '2027-03-15'] as $day) {
+            $keys[] = 's' . $this->scan("{$day} 18:00:00", null)->id;
+        }
+        $keys[] = 'p' . MailboxPickup::create(['picked_up_at' => '2027-03-20 17:00:00'])->id;
+        $keys[] = 'p' . MailboxPickup::create(['picked_up_at' => '2027-03-20 17:00:00'])->id;
+        foreach ([1, 2, 3, 50] as $limit) {
+            $seen = [];
+            $before = null;
+            do {
+                $r = $this->actingAs($this->admin)->getJson("/admin/mailbox-check?limit={$limit}" . ($before ? "&before={$before}" : ''))->assertOk()->assertJsonPath('open.key', 'open');
+                $seen = [...$seen, ...array_column($r->json('chapters'), 'key')];
+                $before = $r->json('next_before');
+            } while ($before && count($seen) < 30);
+            $this->assertEqualsCanonicalizing($keys, $seen, "limit {$limit}");
+            $this->assertCount(count($keys), $seen);
+        }
+    }
+
+    public function test_the_number_of_queries_does_not_grow_with_the_rows(): void
+    {
+        $count = function (string $url): int {
+            DB::flushQueryLog();
+            DB::enableQueryLog();
+            $this->actingAs($this->admin)->getJson($url)->assertOk();
+            DB::disableQueryLog();
+
+            return count(DB::getQueryLog());
+        };
+        $this->notice('2027-03-01 10:00:00', $this->ups(1));
+        $this->scan('2027-03-02 18:00:00', $this->ups(1));
+        $few = [$count('/admin/mailbox-check'), $count('/admin/mailbox-check/flags'), $count('/admin/mailbox-check/open')];
+        for ($i = 2; $i < 60; $i++) {
+            $n = $this->notice('2027-03-01 10:00:00', $this->ups($i));
+            $this->scan('2027-03-' . str_pad((string) (2 + $i % 20), 2, '0', STR_PAD_LEFT) . ' 18:00:00', $this->ups($i + 5));
+            MailboxResolution::create(['notice_id' => $n->id, 'reason' => 'lost', 'created_by' => $this->admin->id]);
+        }
+        $this->assertSame($few, [$count('/admin/mailbox-check'), $count('/admin/mailbox-check/flags'), $count('/admin/mailbox-check/open')]);
+        $this->assertLessThanOrEqual(10, max($few));
+    }
+
+    // ---- who ---------------------------------------------------------------------------------
+
+    public function test_san_diego_works_with_it_tijuana_and_customers_do_not(): void
+    {
+        $sd = $this->employee(null);
+        $this->actingAs($sd)->getJson('/employee/mailbox-check')->assertOk();
+        $id = $this->postJson('/employee/mailbox-check/pickups', ['picked_up_at' => '2027-03-30T18:00:00Z', 'charged_count' => 5])->assertCreated()->json('pickup.id');
+        $this->putJson("/employee/mailbox-check/pickups/{$id}", ['charged_count' => 6])->assertOk()->assertJsonPath('pickup.charged_count', 6)->assertJsonPath('pickup.picked_up_at', '2027-03-30T18:00:00Z');
+        $this->getJson('/admin/mailbox-check')->assertForbidden();
+        $this->postJson('/employee/mailbox-check/import')->assertStatus(405); // admin only: no such route
+        $this->postJson('/admin/mailbox-check/notices/ingest', ['messages' => []])->assertForbidden();
+
+        $tj = $this->employee('tijuana');
+        foreach (['', '/open', '/flags'] as $path) $this->actingAs($tj)->getJson("/employee/mailbox-check{$path}")->assertForbidden();
+        $this->deleteJson("/employee/mailbox-check/pickups/{$id}")->assertForbidden();
+        $this->actingAs(User::factory()->createQuietly(['role' => 'customer']))->getJson('/employee/mailbox-check')->assertForbidden();
+        $this->actingAs($sd)->deleteJson("/employee/mailbox-check/pickups/{$id}")->assertOk();
+        $this->assertSame(0, MailboxPickup::count());
+    }
+
+    public function test_the_ingest_token_posts_notices_and_nothing_else(): void
+    {
+        $token = fn (array $abilities, ?User $u = null) => ($u ?? $this->admin)->createToken('t', $abilities)->plainTextToken;
+        $call = function (string $token, string $method, string $url, array $data = []) {
+            $this->app['auth']->forgetGuards();
+
+            return $this->withHeader('Authorization', "Bearer {$token}")->json($method, $url, $data);
+        };
+        $url = '/admin/mailbox-check/notices/ingest';
+        $body = ['messages' => [['message_id' => 'm1', 'received_at' => '2027-03-30T10:00:00Z']]];
+        $limited = $token(['mailbox:ingest']);
+        $call($limited, 'POST', $url, $body)->assertOk()->assertExactJson(['created' => 1, 'updated' => 0]);
+        $call($limited, 'GET', '/admin/mailbox-check')->assertForbidden();
+        $call($limited, 'POST', '/admin/mailbox-check/pickups', ['picked_up_at' => '2027-03-30'])->assertForbidden();
+        $call($token(['*']), 'POST', $url, $body)->assertOk()->assertExactJson(['created' => 0, 'updated' => 0]);
+        $call($token(['label-scans:arrivals']), 'POST', $url, $body)->assertForbidden();
+        $call($token(['*'], User::factory()->createQuietly(['role' => 'customer'])), 'POST', $url, $body)->assertForbidden();
+        $this->app['auth']->forgetGuards();
+        $this->flushHeaders()->postJson($url, $body)->assertUnauthorized();
+    }
+
+    // ---- settling ----------------------------------------------------------------------------
+
+    public function test_a_row_is_settled_changed_and_opened_again(): void
+    {
+        $n = $this->notice('2027-03-01 10:00:00', $this->ups(1));
+        $s = $this->scan('2027-03-02 18:00:00', $this->ups(2));
+        $tj = $this->scan('2027-03-02 18:00:00', $this->ups(3), ['location' => 'tijuana']);
+        $post = fn (array $d) => $this->actingAs($this->admin)->postJson('/admin/mailbox-check/resolutions', $d);
+        $post(['reason' => 'lost'])->assertUnprocessable();
+        $post(['notice_id' => $n->id, 'label_scan_id' => $s->id, 'reason' => 'lost'])->assertUnprocessable();
+        $post(['notice_id' => $n->id, 'reason' => 'nope'])->assertUnprocessable();
+        $post(['notice_id' => 999, 'reason' => 'lost'])->assertUnprocessable();
+        $post(['label_scan_id' => $tj->id, 'reason' => 'lost'])->assertUnprocessable();
+
+        $id = $post(['notice_id' => $n->id, 'reason' => 'lost'])->assertCreated()->json('resolution.id');
+        $post(['notice_id' => $n->id, 'label_scan_id' => null, 'reason' => 'with_po_box', 'note' => 'they have it'])->assertCreated()->assertJsonPath('resolution.id', $id);
+        $post(['label_scan_id' => $s->id, 'reason' => 'not_ours'])->assertCreated()->assertJsonPath('resolution.by', 'Admin');
+        $this->getJson('/admin/mailbox-check')->assertJsonPath('unresolved', ['missing' => 0, 'unannounced' => 0, 'charged_gap' => 0])->assertJsonPath('chapters.0.counts.resolved', 2)->assertJsonPath('chapters.0.level', 'ok');
+        $this->getJson("/admin/mailbox-check/s{$s->id}")->assertJsonFragment(['reason' => 'with_po_box', 'note' => 'they have it']);
+        $this->deleteJson("/admin/mailbox-check/resolutions/{$id}")->assertOk();
+        $this->getJson('/admin/mailbox-check/flags')->assertJsonPath('rows.0.id', "n{$n->id}");
+    }
+
+    public function test_a_pickup_in_the_future_or_with_a_bad_count_is_refused(): void
+    {
+        $post = fn (array $d) => $this->actingAs($this->admin)->postJson('/admin/mailbox-check/pickups', $d)->assertUnprocessable();
+        $post([]);
+        $post(['picked_up_at' => '2028-03-30T10:00:00Z']);
+        $post(['picked_up_at' => '2027-03-30T10:00:00Z', 'charged_count' => -1]);
+    }
+
+    // ---- notices in --------------------------------------------------------------------------
+
+    public function test_a_blank_message_read_again_with_text_is_filled_in_not_repeated(): void
+    {
+        $m = ['message_id' => 'wamid.A', 'received_at' => '2027-03-30T10:00:00-07:00'];
+        $this->ingest([$m, $m])->assertExactJson(['created' => 1, 'updated' => 0]);
+        $row = MailboxNotice::sole();
+        $this->assertSame(['whatsapp', 'wamid.A', '2027-03-30 17:00:00', null], [$row->source, $row->external_id, $row->received_at->format('Y-m-d H:i:s'), $row->tracking_number]);
+
+        $full = $m + ['text' => "Paquetes: {$this->ups(1)} {$this->ups(2)} {$this->ups(3)}", 'raw_type' => 'text'];
+        $this->ingest([$full])->assertExactJson(['created' => 2, 'updated' => 1]);
+        $this->assertSame(['wamid.A#1' => $this->ups(1), 'wamid.A#2' => $this->ups(2), 'wamid.A#3' => $this->ups(3)], MailboxNotice::orderBy('id')->pluck('tracking_number', 'external_id')->all());
+        $this->assertSame($row->id, MailboxNotice::where('external_id', 'wamid.A#1')->value('id'), 'the row keeps its id, and so what was settled on it');
+        $this->assertSame(['ups'], MailboxNotice::pluck('carrier')->map(fn ($c) => strtolower($c))->unique()->all());
+        $this->ingest([$full])->assertExactJson(['created' => 0, 'updated' => 0]);
+        $this->ingest([$m])->assertExactJson(['created' => 0, 'updated' => 0]);
+        $this->assertSame(0, MailboxNotice::whereNull('text')->count(), 'a blank copy never wipes the text');
+    }
+
+    public function test_numbers_given_apart_and_in_the_text_are_one_package_each(): void
+    {
+        $this->ingest([['message_id' => 'B', 'received_at' => '2027-03-30T10:00:00Z', 'text' => $this->ups(1), 'tracking_numbers' => [strtolower($this->ups(1)), 'ODD-FORMAT-0001']]])
+            ->assertExactJson(['created' => 2, 'updated' => 0]);
+        $this->assertSame([$this->ups(1), 'ODD-FORMAT-0001'], MailboxNotice::orderBy('id')->pluck('tracking_number')->all());
+        $this->ingest([['message_id' => 'B2']])->assertUnprocessable();
+    }
+
+    private function chat(): string
+    {
+        return implode("\n", [
+            '[3/30/27, 10:00:05 AM] Test PO Box: Package received ' . $this->ups(1),
+            '[3/30/27, 10:00:40 AM] Test PO Box: Package received ' . $this->ups(2),
+            '[3/30/27, 10:05:00 AM] Boxly: thank you',
+            '[3/30/27, 11:00:00 AM] Test PO Box: Two packages ' . $this->ups(3) . ' and ' . $this->ups(4),
+            '[3/30/27, 11:30:00 AM] Test PO Box: we close early today',
+        ]);
+    }
+
+    public function test_an_exported_chat_is_previewed_then_imported_once(): void
+    {
+        $this->upload($this->chat(), ['dry_run' => 1])->assertOk()->assertJson(['messages' => 4, 'created' => 5, 'updated' => 0, 'without_tracking' => 1, 'sender' => 'Test PO Box'])
+            ->assertJsonPath('sample.0.tracking', $this->ups(1))->assertJsonPath('sample.0.received_at', '2027-03-30T17:00:05Z')->assertJsonCount(2, 'senders');
+        $this->assertSame(0, MailboxNotice::count(), 'a dry run saves nothing');
+        $this->upload($this->chat())->assertOk()->assertJson(['created' => 5, 'updated' => 0])->assertJsonMissingPath('sample');
+        $this->upload($this->chat())->assertOk()->assertJson(['created' => 0, 'updated' => 0]);
+        $this->assertSame(5, MailboxNotice::count());
+        $this->upload($this->chat(), ['sender' => 'Nobody'])->assertUnprocessable();
+        $this->upload('hello')->assertUnprocessable();
+        $this->upload("PK\x03\x04 zip")->assertUnprocessable();
+    }
+
+    public function test_the_export_fills_in_the_blank_notices_suite_saved(): void
+    {
+        $this->ingest([
+            ['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:06Z'], ['message_id' => 'w2', 'received_at' => '2027-03-30T17:00:42Z'],
+            ['message_id' => 'w3', 'received_at' => '2027-03-30T18:00:03Z'], ['message_id' => 'w9', 'received_at' => '2027-03-30T23:00:00Z'],
+        ])->assertJson(['created' => 4]);
+        $this->upload($this->chat())->assertOk()->assertJson(['created' => 2, 'updated' => 3]); // the second package of w3, and the message Suite never saw
+        $this->assertSame([$this->ups(1), $this->ups(2)], [MailboxNotice::firstWhere('external_id', 'w1')->tracking_number, MailboxNotice::firstWhere('external_id', 'w2')->tracking_number]);
+        $this->assertSame([$this->ups(3), $this->ups(4)], MailboxNotice::where('external_id', 'like', 'w3#%')->orderBy('external_id')->pluck('tracking_number')->all());
+        $this->assertNull(MailboxNotice::firstWhere('external_id', 'w9')->text);
+        $this->upload($this->chat())->assertOk()->assertJson(['created' => 0, 'updated' => 0]);
+        $this->assertSame(6, MailboxNotice::count());
+    }
+
+    public function test_suite_messages_after_an_import_are_the_same_notices(): void
+    {
+        $this->upload($this->chat())->assertOk();
+        $this->ingest([
+            ['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:06Z'], ['message_id' => 'w3', 'received_at' => '2027-03-30T18:00:03Z', 'text' => 'Two packages ' . $this->ups(3) . ' and ' . $this->ups(4)],
+        ])->assertJson(['created' => 0]);
+        $this->assertSame(5, MailboxNotice::count());
+        $this->assertSame($this->ups(1), MailboxNotice::firstWhere('external_id', 'w1')->tracking_number);
+        $this->assertSame(2, MailboxNotice::where('source', 'whatsapp')->where('external_id', 'like', 'w3#%')->count());
+        $this->ingest([['message_id' => 'w1', 'received_at' => '2027-03-30T17:00:06Z']])->assertExactJson(['created' => 0, 'updated' => 0]);
+        $this->upload($this->chat())->assertOk()->assertJson(['created' => 0, 'updated' => 0]);
+    }
+
+    public function test_a_long_history_is_quick(): void
+    {
+        $rows = $scans = [];
+        for ($i = 0; $i < 3000; $i++) {
+            $day = Carbon::parse('2027-03-30 18:00')->subDays(intdiv($i, 20));
+            $rows[] = ['source' => 'manual', 'external_id' => "x{$i}", 'received_at' => $day->copy()->subDay(), 'tracking_number' => $this->ups($i)];
+            $scans[] = ['location' => 'san_diego', 'tracking_number' => $this->ups($i), 'created_at' => $day->copy()->addSeconds($i % 20), 'barcodes' => json_encode([$this->ups($i)])];
+        }
+        foreach (array_chunk($rows, 200) as $c) DB::table('mailbox_notices')->insert($c);
+        foreach (array_chunk($scans, 200) as $c) DB::table('label_scans')->insert($c);
+        $t = microtime(true);
+        $r = app(MailboxReconciler::class)->index(20);
+        $ms = (microtime(true) - $t) * 1000;
+        $this->assertCount(20, $r['chapters']);
+        $this->assertSame(['ok'], array_values(array_unique(array_column($r['chapters'], 'level'))));
+        $this->assertLessThan(2000, $ms);
+        fwrite(STDERR, sprintf("\n[mailbox] 3000 scans + 3000 notices: %d ms\n", $ms));
+    }
+}

@@ -30,6 +30,7 @@ return Application::configure(basePath: dirname(__DIR__))
             'admin' => \App\Http\Middleware\AdminMiddleware::class,
             'full.token' => \App\Http\Middleware\FullAccessToken::class,
             'arrivals.reader' => \App\Http\Middleware\ArrivalsReader::class,
+            'mailbox.ingest' => \App\Http\Middleware\MailboxIngest::class,
             'employee' => \App\Http\Middleware\EmployeeMiddleware::class,
             'shopping' => \App\Http\Middleware\ShoppingEmployeeMiddleware::class,
             'edge.cache' => \App\Http\Middleware\EdgeCacheHeaders::class,
