@@ -85,14 +85,14 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $this->notice('2027-03-20 11:00:00', $this->ups(3));
         $s = $this->scan('2027-03-02 18:00:00', $this->ups(1), ['recipient_name' => 'Test Person', 'image_url' => 'https://img.test/1.jpg', 'barcodes' => ['x']]);
         $extra = $this->scan('2027-03-02 18:05:00', $this->ups(9));
-        $this->scan('2027-03-02 18:06:00', $this->ups(2), ['location' => 'tijuana']); // the other warehouse never counts
+        $this->scan('2027-03-02 18:06:00', $this->ups(20), ['location' => 'tijuana']); // the other warehouse's scans are not San Diego's
         MailboxPickup::create(['picked_up_at' => '2027-03-02 17:00:00', 'charged_count' => 4, 'charged_amount_cents' => 400]);
 
         $r = $this->actingAs($this->admin)->getJson('/admin/mailbox-check')->assertOk()
             ->assertJsonCount(1, 'chapters')->assertJsonPath('chapters.0.key', "s{$s->id}")->assertJsonPath('chapters.0.level', 'red')
             ->assertJsonPath('chapters.0.scanned_by', 'Admin')->assertJsonPath('chapters.0.pickups.0.charged_amount_cents', 400)
             ->assertJsonPath('chapters.0.counts', ['announced' => 2, 'charged' => 4, 'scanned' => 2, 'matched' => 1, 'missing' => 1, 'unannounced' => 1,
-                'probable' => 0, 'late' => 0, 'duplicate' => 0, 'unreadable' => 0, 'resolved' => 0, 'charged_gap' => 2, 'receipts_missing' => 0])
+                'probable' => 0, 'late' => 0, 'in_tijuana' => 0, 'duplicate' => 0, 'unreadable' => 0, 'resolved' => 0, 'charged_gap' => 2, 'receipts_missing' => 0])
             ->assertJsonPath('open.counts.announced', 1)->assertJsonPath('last_notice_at', '2027-03-20T11:00:00Z')
             ->assertJsonPath('unresolved', ['missing' => 1, 'unannounced' => 1, 'probable' => 0, 'charged_gap' => 2])->assertJsonPath('next_before', null);
         $this->assertArrayNotHasKey('rows', $r->json('chapters.0'));
@@ -549,5 +549,27 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $this->receipts([['ok', '2027-03-02T23:28:00Z', 100], ['bad', 'nonsense', 100]])->assertStatus(422);
         $this->assertSame(1, MailboxPickup::count(), 'all or nothing');
         $this->actingAs($this->employee('san_diego'))->postJson('/admin/mailbox-check/receipts/ingest', ['receipts' => []])->assertStatus(403);
+    }
+
+    // ---- it got to Tijuana -------------------------------------------------------------------
+
+    public function test_a_package_that_got_to_tijuana_and_who_sees_whose_it_is(): void
+    {
+        $this->notice('2027-03-01 10:00:00', $this->ups(1));
+        $this->notice('2027-03-01 11:00:00', $this->ups(2));
+        $s = $this->scan('2027-03-02 18:00:00', $this->ups(1), ['image_url' => 'https://img.test/sd.jpg']);
+        $t = $this->scan('2027-03-04 18:00:00', $this->ups(2), ['location' => 'tijuana', 'recipient_name' => 'Somebody Private', 'image_url' => 'https://img.test/tj.jpg']);
+        MailboxPickup::create(['picked_up_at' => '2027-03-02 17:00:00', 'charged_count' => 2]);
+        $row = function (User $who, string $ns) use ($s) {
+            $r = $this->actingAs($who)->getJson("/{$ns}/mailbox-check/s{$s->id}")->assertOk();
+            $this->assertStringNotContainsString('Somebody', $r->content());
+
+            return collect($r->json('rows'))->firstWhere('status', 'in_tijuana');
+        };
+        $this->assertSame([$t->id, 'https://img.test/tj.jpg'], [$row($this->admin, 'admin')['tijuana']['id'], $row($this->admin, 'admin')['image_url']]);
+        $this->assertSame([$t->id, null], [$row($this->employee('san_diego'), 'employee')['tijuana']['id'], $row($this->employee('san_diego'), 'employee')['image_url']]);
+        $this->actingAs($this->admin)->getJson('/admin/mailbox-check')->assertJsonPath('unresolved', ['missing' => 0, 'unannounced' => 0, 'probable' => 0, 'charged_gap' => 0])
+            ->assertJsonPath('chapters.0.level', 'amber')->assertJsonPath('chapters.0.reasons', ['not_scanned_in_san_diego'])->assertJsonPath('chapters.0.counts.in_tijuana', 1);
+        $this->getJson('/admin/mailbox-check/flags')->assertJsonCount(0, 'rows');
     }
 }

@@ -658,4 +658,72 @@ class MailboxReconcilerTest extends TestCase
         $c = $this->run_($scans, $notices, [$this->receipt('2027-03-10 22:02', 5)])['chapters'];
         $this->assertSame([1, 5], [count($c), $c[0]['counts']['scanned']]);
     }
+
+    // ---- it got to Tijuana -------------------------------------------------------------------
+
+    private function withTijuana(array $scans, array $notices, array $pickups, array $tijuana, array $resolutions = [], string $now = self::NOW): array
+    {
+        return MailboxReconciler::reconcile($scans, $notices, $pickups, $resolutions, $this->at($now), $this->at('2026-01-01 00:00'), false, null, $tijuana)['chapters'];
+    }
+
+    public function test_a_missing_package_scanned_in_tijuana_is_not_missing(): void
+    {
+        $scans = $this->many(3, '2027-03-10 18:00', true);
+        $notices = $this->many(5, '2027-03-09 18:00', false, true);
+        $paid = $this->receipt('2027-03-10 18:05', 5);
+        $t = [$this->scan('2027-03-12 20:00', $this->ups(4), ['image_url' => 'https://img.test/t.jpg', 'recipient_name' => 'Somebody'])];
+        $c = $this->withTijuana($scans, $notices, [$paid], $t)[0];
+        $this->assertSame(['red', ['missing', 'charged_gap', 'not_scanned_in_san_diego'], 1, 1, 1, 3], [$c['level'], $c['reasons'], $c['counts']['missing'], $c['counts']['in_tijuana'], $c['counts']['charged_gap'], $c['counts']['scanned']]);
+        $row = array_values(array_filter($c['rows'], fn ($r) => $r['status'] === 'in_tijuana'))[0];
+        $this->assertSame([['id' => $t[0]['id'], 'created_at' => '2027-03-12T20:00:00Z'], 'https://img.test/t.jpg', null, null, "n{$notices[3]['id']}"], [$row['tijuana'], $row['image_url'], $row['scan'], $row['recipient_name'], $row['id']]);
+        $this->assertSame([[1, [$this->ups(5)]]], array_map(fn ($p) => [$p['in_tijuana'], $p['missing']], $c['pickups']));
+
+        // the other one too, by its barcode: amber, and nothing is missing
+        $c = $this->withTijuana($scans, $notices, [$paid], [...$t, $this->scan('2027-03-13 20:00', null, ['barcodes' => [$this->ups(5)]])])[0];
+        $this->assertSame(['amber', ['not_scanned_in_san_diego'], 0, 0, 2], [$c['level'], $c['reasons'], $c['counts']['missing'], $c['counts']['charged_gap'], $c['counts']['in_tijuana']]);
+    }
+
+    public function test_what_does_not_count_as_reaching_tijuana(): void
+    {
+        $notice = $this->notice('2027-03-09 18:00', $this->ups(1));
+        $other = $this->scan('2027-03-10 18:00', $this->ups(90));
+        $see = fn (array $tijuana, array $scans = [], array $notices = []) => $this->statuses($this->withTijuana([$other, ...$scans], [$notice, ...$notices], [], $tijuana)[0]);
+        $this->assertSame(['in_tijuana', 'unannounced'], $see([$this->scan('2027-03-12 18:00', $this->ups(1))]));
+        $this->assertSame(['missing', 'unannounced'], $see([$this->scan('2027-03-09 17:59', $this->ups(1))]), 'scanned before it was announced');
+        $this->assertSame(['missing', 'unannounced'], $see([$this->scan('2027-04-23 18:01', $this->ups(1))]), 'more than 45 days');
+        $this->assertSame(['missing', 'unannounced'], $see([$this->scan('2027-03-12 18:00', '9' . substr($this->ups(1), 1))]), 'the same ending is not enough');
+        $this->assertSame(['matched', 'unannounced'], $see([$this->scan('2027-03-12 18:00', $this->ups(1))], [$this->scan('2027-03-10 18:01', $this->ups(1))]), 'San Diego goes first');
+        $this->assertSame(['in_tijuana', 'missing', 'unannounced'], $see([$this->scan('2027-03-12 18:00', $this->ups(1), ['other_tracking' => [$this->ups(2)]])], [], [$this->notice('2027-03-09 19:00', $this->ups(2))]), 'one label, one package');
+    }
+
+    public function test_totals_waiting_packages_and_pickups_that_went_straight_to_tijuana(): void
+    {
+        // half of them without a number: totals, as before
+        $scans = $this->many(1, '2027-03-10 18:00', true);
+        $notices = [$this->notice('2027-03-09 18:00', $this->ups(9)), ...$this->many(2, '2027-03-09 19:00', false)];
+        $t = [$this->scan('2027-03-12 20:00', $this->ups(9))];
+        $c = $this->withTijuana($scans, $notices, [$this->receipt('2027-03-10 18:05', 3)], $t)[0];
+        $this->assertSame(['counts', 'red', 0, 2], [$c['mode'], $c['level'], $c['counts']['in_tijuana'], $c['counts']['charged_gap']]);
+
+        // paid, never scanned in San Diego: all of it, and then all but one, was scanned in Tijuana
+        $notices = $this->many(3, '2027-03-09 18:00', false, true);
+        $paid = $this->receipt('2027-03-10 18:05', 3);
+        $all = $this->many(3, '2027-03-12 18:00', true);
+        $c = $this->withTijuana([], $notices, [$paid], $all)[0];
+        $this->assertSame(['amber', ['not_scanned_in_san_diego']], [$c['level'], $c['reasons']]);
+        $c = $this->withTijuana([], $notices, [$paid], array_slice($all, 0, 2))[0];
+        $this->assertSame(['red', ['missing', 'charged_gap', 'not_scanned', 'not_scanned_in_san_diego'], 1], [$c['level'], $c['reasons'], $c['counts']['charged_gap']]);
+        $this->assertSame(['waiting', 'waiting', 'waiting'], $this->statuses($this->withTijuana([], $notices, [$paid], $all, [], '2027-03-11 12:00')[0]), 'still to be scanned');
+    }
+
+    public function test_in_tijuana_with_the_normal_difference_of_one_and_with_a_reason_given_before(): void
+    {
+        $scans = $this->many(3, '2027-03-10 18:00', true);
+        $notices = $this->many(5, '2027-03-09 18:00', false, true);
+        $t = [$this->scan('2027-03-12 20:00', $this->ups(4))];
+        $c = $this->withTijuana($scans, $notices, [$this->receipt('2027-03-10 18:05', 4)], $t)[0];
+        $this->assertSame(['amber', ['not_scanned_in_san_diego'], 0], [$c['level'], $c['reasons'], $c['counts']['missing']], '5 announced, 4 charged, 3 + 1 arrived');
+        $c = $this->withTijuana($scans, $notices, [$this->receipt('2027-03-10 18:05', 5)], $t, [$this->settle($notices[3], 'other')])[0];
+        $this->assertSame([1, 0, 1], [$c['counts']['in_tijuana'], $c['counts']['resolved'], $c['counts']['charged_gap']], 'where it is beats what somebody guessed');
+    }
 }

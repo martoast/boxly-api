@@ -403,4 +403,33 @@ class MailboxAlertsTest extends LiveShoppingTestCase
         $this->artisan('boxly:mailbox-alerts')->assertSuccessful()->run();
         $this->assertSame(0, MailboxAlert::count());
     }
+
+    // ---- it got to Tijuana -------------------------------------------------------------------
+
+    public function test_what_got_to_tijuana_is_not_told_as_missing(): void
+    {
+        $tijuana = fn (string $at, int $n) => LabelScan::create(['location' => 'tijuana', 'tracking_number' => $this->ups($n), 'recipient_name' => 'Somebody Private'])->forceFill(['created_at' => $at])->save();
+        $this->began();
+        $this->notices('2027-03-02 18:00', 6, true);
+        $this->scans('2027-03-02 22:00', 3, true);
+        $this->receipt('2027-03-02 22:05', 6);
+        $tijuana('2027-03-02 22:40', 4);
+        $tijuana('2027-03-02 22:41', 5);
+        $this->assertSame(['Falta 1 paquete de la recolección del 2 mar'], $this->at('2027-03-02 23:00'));
+        $a = Mail::sent(MailboxAlertMail::class)->last();
+        $this->assertSame([$this->ups(6)], $a->alert['missing']);
+        $this->assertContains('2 paquetes no se escanearon en San Diego, pero llegaron a Tijuana.', $a->alert['lines']);
+        $this->assertStringNotContainsString('Somebody', $a->render());
+    }
+
+    public function test_no_mail_when_all_that_is_left_got_to_tijuana(): void
+    {
+        $this->began();
+        $this->notices('2027-03-02 18:00', 3, true);
+        $this->receipt('2027-03-02 22:05', 3); // never scanned in San Diego
+        foreach ([1, 2, 3] as $n) LabelScan::create(['location' => 'tijuana', 'tracking_number' => $this->ups($n)])->forceFill(['created_at' => '2027-03-03 18:00'])->save();
+        $this->assertSame([], $this->at('2027-03-03 22:30'));
+        LabelScan::where('location', 'tijuana')->where('tracking_number', $this->ups(3))->delete();
+        $this->assertSame(['Falta 1 paquete de la recolección del 2 mar'], $this->at('2027-03-03 22:40'));
+    }
 }

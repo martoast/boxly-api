@@ -45,9 +45,15 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
     }
 
     /** One chapter of the PO box check with every package in it. key: "open", or a chapter's key ("s123", "p45"). */
-    public function show(string $key, MailboxReconciler $check)
+    public function show(Request $request, string $key, MailboxReconciler $check)
     {
-        return response()->json($check->show($key) ?? abort(404, 'No such chapter.'));
+        $data = $check->show($key) ?? abort(404, 'No such chapter.');
+        if ($request->user()->isWarehouseEmployee()) {
+            // San Diego sees that a package got to Tijuana, not whose it is: the name is on the label's photo
+            foreach ($data['rows'] as &$row) if ($row['tijuana']) $row['image_url'] = null;
+        }
+
+        return response()->json($data);
     }
 
     /** Every unresolved package of the last 60 days: announced and not scanned, scanned and not announced, or to confirm. */

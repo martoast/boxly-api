@@ -133,7 +133,8 @@ class MailboxAlerts
         // charged, and announced just before paying ("maybe in the next one" on the screen): the likeliest ones
         if (count($missing) < $gone) $missing = [...$missing, ...$numbers('recent')];
         $lines = $late ? ['Ya llegó el recibo que faltaba.'] : [];
-        if ($c['state'] === 'to_scan') {
+        $untouched = $c['state'] === 'to_scan' && ! $n['in_tijuana'];
+        if ($untouched) {
             $subject = "No se ha escaneado la recolección del {$day}" . ($n['charged'] ? ' (' . $this->packages($n['charged']) . ')' : '');
             $lines[] = 'Se recogió y pasó más de un día sin que se escaneara ningún paquete en San Diego.';
         } elseif ($c['level'] === 'red') {
@@ -143,10 +144,11 @@ class MailboxAlerts
             $subject = "No llegó el recibo de la recolección del {$day}";
             $lines[] = 'Pasó más de un día y no sabemos cuántos paquetes cobró el buzón. Sin ese número no podemos asegurar que estén todos.';
         }
-        if (count($missing) < $gone && $c['state'] !== 'to_scan') {
+        if (count($missing) < $gone && ! $untouched) {
             $lines[] = $c['mode'] === 'counts' ? 'Los avisos no traen número de rastreo: solo podemos comparar los totales, no decir cuáles faltan. Pueden ser sobres o cajas que no se escanearon.'
                 : 'No todos los que faltan tienen número. Pueden ser sobres o cajas que no se escanearon.';
         }
+        if ($n['in_tijuana']) $lines[] = $n['in_tijuana'] === 1 ? '1 paquete no se escaneó en San Diego, pero llegó a Tijuana.' : "{$n['in_tijuana']} paquetes no se escanearon en San Diego, pero llegaron a Tijuana.";
         if ($c['level'] === 'red' && $n['charged'] === null) $lines[] = 'Tampoco ha llegado el recibo.';
 
         $more = count($missing) - 40;
