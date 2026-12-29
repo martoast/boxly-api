@@ -544,7 +544,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
 
     public function test_receipts_without_packages_or_with_cents_and_who_may_send_them(): void
     {
-        $this->receipts([['rent', '2027-03-02T23:28:00Z', 0, 3000], ['odd', '2027-03-03T23:28:00Z', 450]])->assertJson(['created' => 1, 'skipped' => 1]);
+        $this->receipts([['rent', '2027-03-02T23:28:00Z', 0, 3000], ['odd', '2027-03-03T23:28:00Z', 450]])->assertJson(['created' => 1, 'skipped' => 1, 'skipped_ids' => ['rent']]);
         $this->assertNull(MailboxPickup::first()->charged_count);
         $this->receipts([['ok', '2027-03-02T23:28:00Z', 100], ['bad', 'nonsense', 100]])->assertStatus(422);
         $this->assertSame(1, MailboxPickup::count(), 'all or nothing');
