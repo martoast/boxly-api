@@ -36,6 +36,6 @@ class BoxHoldMail extends Mailable
             'Motivo'  => OrderBoxHold::REASONS[$h->reason] ?? $h->reason,
             'Nota'    => $h->note,
             'Marcó'   => $h->created_by_name,
-        ]), 'url' => rtrim(config('app.frontend_url'), '/') . "/app/admin/orders/{$h->order_id}"]);
+        ]), 'url' => rtrim(config('app.frontend_url'), '/') . "/app/admin/orders/{$h->order_id}#fotos"]);
     }
 }

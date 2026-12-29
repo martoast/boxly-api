@@ -104,6 +104,7 @@ class BoxPhotoView
             'boxes' => array_values(array_map(fn ($b) => ['number' => $b['number'], 'label' => $b['label'], 'photos' => $b['photos']->count(), 'visible' => $b['visible']->count(),
                 'thumb' => ($p = $b['main'] ?? $b['photos']->first()) ? $this->thumb($p) : null, 'told_at' => $b['told']?->sent_at->toIso8601String(), 'hold' => $b['hold'] ? $this->hold($b['hold']) : null], $o['boxes'])),
             'unassigned' => $o['unassigned']->count(),
+            'unassigned_thumb' => ($p = $o['unassigned']->last()) ? $this->thumb($p) : null,
             'needs_check' => $o['unassigned']->filter(fn ($p) => $p->needs_check || $p->box_number !== null)->count(),
             'holds' => $o['holds']->whereNull('resolved_at')->map(fn ($h) => $this->hold($h))->values(),
         ];

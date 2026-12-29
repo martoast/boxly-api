@@ -192,6 +192,8 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $d = $this->detail($o);
         $this->assertSame([0, 1, 1], array_map(fn ($b) => count($b['photos']), $d['boxes']));
         $this->assertCount(1, $d['unassigned']);
+        $o->update(['planned_ship_date' => '2026-12-29']);
+        $this->assertStringContainsString('box-photos/', $this->getJson('/admin/box-photos/day')->json('orders.0.unassigned_thumb'), 'an order without boxes yet has its picture in the list too');
     }
 
     public function test_the_same_client_id_never_saves_twice_and_never_moves_or_restores(): void
@@ -246,6 +248,22 @@ class BoxPhotoTest extends LiveShoppingTestCase
         Storage::shouldReceive('disk->put')->andReturn(false); // the disk does not throw: it answers false
         $this->send($o)->assertStatus(500)->assertJsonPath('code', 'not_saved');
         $this->assertSame(0, OrderBoxPhoto::count());
+    }
+
+    /** As an iPhone held upright writes it: the sensor's picture lying down, a rotation mark in the HEIF and again in the EXIF, and the place. */
+    public function test_an_iphone_heic_comes_out_upright_and_without_its_place(): void
+    {
+        if (! extension_loaded('imagick')) $this->markTestSkipped('needs Imagick with HEIC, as in production');
+        $heic = file_get_contents(base_path('tests/fixtures/box-photo-iphone.heic'));
+        $p = OrderBoxPhoto::find($this->send($this->order($this->customer()), ['file' => UploadedFile::fake()->createWithContent('IMG_1.HEIC', $heic)])->assertStatus(201)->json('photo.id'));
+        $this->assertSame([240, 320], [$p->width, $p->height]);
+        $copy = Storage::disk('spaces')->get($p->display_path);
+        $this->assertSame([240, 320], array_slice(getimagesizefromstring($copy), 0, 2));
+        $this->assertStringNotContainsString('Exif', $copy);
+        $im = new \Imagick();
+        $im->readImageBlob($copy);
+        $c = $im->getImagePixelColor(120, 20)->getColor(); // the light wall is at the top, not at a side
+        $this->assertGreaterThan(170, min($c['r'], $c['g'], $c['b']));
     }
 
     public function test_heic_is_kept_as_it_is_with_a_jpeg_to_look_at(): void
@@ -572,7 +590,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $this->getJson('/admin/box-photos/day?date=29/12/2026')->assertStatus(422);
         // after midnight UTC and before midnight in Tijuana it is still the 29th; at 8 a.m. UTC it is the 30th
         $this->later(7 * 60);
-        $this->assertSame([[$today->id, 2]], array_map(fn ($p) => [$p['order_id'], $p['number']], $this->getJson('/admin/box-photos/day')->assertJsonPath('date', '2026-12-30')->json('pending')));
+        $this->assertSame([[$today->id, 2, 2]], array_map(fn ($p) => [$p['order_id'], $p['number'], $p['boxes_total']], $this->getJson('/admin/box-photos/day')->assertJsonPath('date', '2026-12-30')->json('pending')));
     }
 
     public function test_search_by_name_phone_email_or_number(): void
@@ -847,7 +865,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         Mail::assertSent(BoxHoldMail::class, 1);
         Mail::assertSent(BoxHoldMail::class, function (BoxHoldMail $m) use ($o) {
             $html = $m->render();
-            foreach (['Revisar: puede que no se pueda enviar', $o->order_number, 'Caja 2, Small 42x27x32', 'Baterías', 'power bank', "https://boxly.test/app/admin/orders/{$o->id}", 'Ana &lt;b&gt;'] as $words) $this->assertStringContainsString($words, $html);
+            foreach (['Revisar: puede que no se pueda enviar', $o->order_number, 'Caja 2, Small 42x27x32', 'Baterías', 'power bank', "https://boxly.test/app/admin/orders/{$o->id}#fotos", 'Ana &lt;b&gt;'] as $words) $this->assertStringContainsString($words, $html);
             $this->assertStringNotContainsString('box-photos/2026', $html, 'no photo and no link to its file');
 
             return $m->hasTo('contact@boxly.mx');

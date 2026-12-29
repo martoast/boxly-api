@@ -56,7 +56,7 @@ class AdminBoxPhotoController extends Controller
             foreach ($this->view->load($on($from, $to)) as $o) {
                 foreach ($o['boxes'] as $b) {
                     if ($b['photos']->isEmpty()) $pending[] = ['order_id' => $o['order']->id, 'order_number' => $o['order']->order_number, 'customer' => $o['order']->user?->name,
-                        'ship_date' => $o['order']->planned_ship_date->toDateString(), 'number' => $b['number'], 'label' => $b['label'], 'unassigned' => $o['unassigned']->count()];
+                        'ship_date' => $o['order']->planned_ship_date->toDateString(), 'number' => $b['number'], 'label' => $b['label'], 'boxes_total' => count($o['boxes']), 'unassigned' => $o['unassigned']->count()];
                 }
             }
         }
