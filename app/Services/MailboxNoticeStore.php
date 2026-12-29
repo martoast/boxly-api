@@ -23,6 +23,9 @@ class MailboxNoticeStore
      */
     private const SKIP_CLOSE = 15;
     private const SKIP_FAR = 61;
+    /** Rows from the reader on WhatsApp Web (2026-12-29): the same chat with its words, known to the second, seconds before or after Suite's blank copy. */
+    public const WEB = 'web-';
+    private const WEB_SETTLED = 180; // by then both copies are here: one still alone may have a slow twin
     /** Another time zone: how far the whole-hour shift is looked for, and how much of the export has to fit with it. */
     private const MAX_SHIFT = 14;
 
@@ -39,7 +42,7 @@ class MailboxNoticeStore
      *         (rows), not messages. filled: were blank, now have text or a number (part of updated). left_blank and shift_hours: only
      *         for an import, see leftBlank() and shiftHours().
      */
-    public function save(string $source, array $messages, bool $dryRun = false): array
+    public function save(string $source, array $messages, bool $dryRun = false, bool $web = false): array
     {
         $messages = $this->oneEach($messages);
         for ($try = 1; ; $try++) {
@@ -47,6 +50,7 @@ class MailboxNoticeStore
             [$leftBlank, $shift] = [0, null];
             DB::beginTransaction();
             try {
+                if ($web) $this->absorb($messages);
                 $this->run($source, $messages);
                 foreach (array_chunk($this->insert, 200) as $rows) {
                     MailboxNotice::insert($rows);
@@ -54,7 +58,7 @@ class MailboxNoticeStore
                 foreach (array_chunk($this->reopen, 500) as $ids) {
                     $this->reopened += MailboxResolution::whereIn('notice_id', $ids)->delete();
                 }
-                if ($source === 'import' && $messages) {
+                if ($source === 'import' && ! $web && $messages) {
                     $leftBlank = $this->leftBlank($messages);
                     $shift = $this->shiftHours($messages);
                 }
@@ -185,15 +189,46 @@ class MailboxNoticeStore
         }
 
         $export = array_column($source === 'import' ? $mine : $theirs, 'at');
-        $seconds = (bool) array_filter($export, fn ($t) => $t % 60 !== 0);
+        // the reader's copy only pairs closely: its own blank may still be on its way, and a neighbour's is not its own
+        $web = fn (string $id) => str_starts_with($id, self::WEB);
+        $seconds = array_filter($export, fn ($t) => $t % 60 !== 0) || ($source === 'import' && $web((string) $mine[0]['id']))
+            || array_filter($theirs, fn ($t) => $web($t['rows'][0]->external_id));
         foreach ($seconds ? [self::SKIP_CLOSE, self::SKIP_FAR] : [self::SKIP_FAR] as $skip) {
-            $pairs += $this->inOrder(array_diff_key($mine, $pairs), array_diff_key($theirs, array_flip($pairs)), $seconds, $skip);
+            $a = array_diff_key($mine, $pairs);
+            $b = array_diff_key($theirs, array_flip($pairs));
+            if ($skip === self::SKIP_FAR) {
+                $a = array_filter($a, fn ($m) => ! $web((string) $m['id']));
+                $b = array_filter($b, fn ($t) => ! $web($t['rows'][0]->external_id));
+            }
+            $pairs += $this->inOrder($a, $b, $seconds, $skip);
         }
 
         $out = [];
         foreach ($pairs as $i => $j) $out[$mine[$i]['id']] = $theirs[$j]['rows'];
 
         return $out;
+    }
+
+    /**
+     * The reader sends the last messages again every time. One of its rows still alone after a few minutes, with one blank notice of
+     * Suite's near it that nothing else explains: Meta was slow, they are the same message. The row takes the blank one's place.
+     */
+    private function absorb(array $messages): void
+    {
+        $ids = array_map(fn ($m) => (string) $m['id'], $messages);
+        $alone = MailboxNotice::where('source', 'import')->whereIn('external_id', $ids)->where('received_at', '<=', now()->subSeconds(self::WEB_SETTLED))->orderBy('received_at')->orderBy('id')->get();
+        if ($alone->isEmpty()) return;
+        $blank = array_values(array_filter($this->groups(['whatsapp'], $alone->first()->received_at->getTimestamp() - 120, $alone->last()->received_at->getTimestamp() + 120),
+            fn ($rows) => count($rows) === 1 && $rows[0]->text === null && ! $rows[0]->tracking_number));
+        $mine = $alone->map(fn ($r) => $this->side($r->received_at->getTimestamp(), $r->text, [$r->tracking_number]))->all();
+        $theirs = array_map(fn ($rows) => $this->side($rows[0]->received_at->getTimestamp(), null, []), $blank);
+        foreach ($this->inOrder($mine, $theirs, true, self::SKIP_FAR) as $i => $j) {
+            $old = $blank[$j][0];
+            $place = ['source' => 'whatsapp', 'external_id' => $old->external_id, 'raw_type' => $old->raw_type, 'media_url' => $old->media_url, 'received_at' => $old->received_at];
+            MailboxResolution::where('notice_id', $old->id)->delete(); // it was said of a notice without a number
+            $old->delete();
+            $alone[$i]->forceFill($place)->save();
+        }
     }
 
     private function side(int $at, ?string $text, array $numbers): array

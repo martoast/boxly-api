@@ -277,6 +277,35 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
         return response()->json($done);
     }
 
+    /**
+     * The reader on WhatsApp Web posts the PO box's notices with their words (Alex 2026-12-29: Meta gives Suite the same messages
+     * without them). Each fills in the blank notice Suite saved of it, or is there first and takes Suite's id when that one comes:
+     * always one package. Its moment is the "Date Received" it says, San Diego time, to the second. Safe to send the last ones again
+     * every time. What is not a package notice (an autoreply, a person writing) is skipped, never counted.
+     */
+    public function ingestWeb(Request $request)
+    {
+        $data = $request->validate([
+            'messages'               => 'required|array|min:1|max:200',
+            'messages.*.message_id'  => 'required|string|max:150',
+            'messages.*.text'        => 'required|string|max:10000',
+        ]);
+        $messages = $skipped = [];
+        foreach ($data['messages'] as $m) {
+            $text = str_replace(["\u{202f}", "\u{a0}", "\u{200e}", "\u{200f}"], [' ', ' ', '', ''], $m['text']);
+            $at = preg_match('/Date Received:\s*([A-Z][a-z]{2} \d{1,2}, \d{4} \d{1,2}:\d{2}:\d{2} [AP]M)/', $text, $d)
+                ? Carbon::createFromFormat('M j, Y g:i:s A', $d[1], 'America/Los_Angeles')->utc() : null;
+            if (! $at || ! str_contains($text, 'Tracking Number:') || $at->gt(now()->addMinutes(10))) {
+                $skipped[] = $m['message_id'];
+                continue;
+            }
+            $messages[] = ['id' => MailboxNoticeStore::WEB . $m['message_id'], 'at' => $at, 'text' => trim($m['text']), 'numbers' => MailboxNoticeText::trackingNumbers($text)];
+        }
+        $saved = $messages ? (new MailboxNoticeStore())->save('import', $messages, web: true) : ['created' => 0, 'updated' => 0, 'filled' => 0];
+
+        return response()->json(['created' => $saved['created'], 'updated' => $saved['updated'], 'filled' => $saved['filled'], 'skipped_ids' => $skipped]);
+    }
+
     /** Of the numbers Suite picked out without the words: 12, 15 or 20 bare digits may be anything, and an unknown format too. */
     private function sureNumbers(array $candidates): array
     {
