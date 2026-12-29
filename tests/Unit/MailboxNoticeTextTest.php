@@ -131,6 +131,17 @@ class MailboxNoticeTextTest extends TestCase
         );
     }
 
+    public function test_the_key_of_what_the_po_box_scanner_writes(): void
+    {
+        $this->assertSame('9400100000000000000013', Notice::key('27179400100000000000000013'), 'USPS after the tail of its ZIP');
+        $this->assertSame('27179400100000000000000014', Notice::key('27179400100000000000000014'), 'not a USPS number: left alone');
+        $this->assertSame('770000123455', Notice::key('00770000123455'), 'FedEx after two zeros');
+        $this->assertSame('00770000123456', Notice::key('00770000123456'));
+        $text = "Your package is ready for pickup\nTracking Number: 27179400100000000000000013\n\nPickup Location: cc\nPackage Fee: \$1.0\n\nDate Received: Dec 29, 2026 11:08:24 AM\n\nDO NOT REPLY to this message";
+        $this->assertSame([['tracking' => '9400100000000000000013', 'carrier' => 'usps']], Notice::trackingNumbers($text));
+        $this->assertSame([['tracking' => '770000123455', 'carrier' => 'fedex']], Notice::trackingNumbers('Tracking Number: 00770000123455'));
+    }
+
     public function test_key(): void
     {
         foreach ([
