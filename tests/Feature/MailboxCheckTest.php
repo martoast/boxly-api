@@ -94,7 +94,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
             ->assertJsonPath('chapters.0.counts', ['announced' => 2, 'charged' => 4, 'scanned' => 2, 'matched' => 1, 'missing' => 1, 'unannounced' => 1,
                 'probable' => 0, 'late' => 0, 'duplicate' => 0, 'unreadable' => 0, 'resolved' => 0, 'charged_gap' => 2, 'receipts_missing' => 0])
             ->assertJsonPath('open.counts.announced', 1)->assertJsonPath('last_notice_at', '2027-03-20T11:00:00Z')
-            ->assertJsonPath('unresolved', ['missing' => 1, 'unannounced' => 1, 'charged_gap' => 2])->assertJsonPath('next_before', null);
+            ->assertJsonPath('unresolved', ['missing' => 1, 'unannounced' => 1, 'probable' => 0, 'charged_gap' => 2])->assertJsonPath('next_before', null);
         $this->assertArrayNotHasKey('rows', $r->json('chapters.0'));
 
         $this->getJson("/admin/mailbox-check/s{$s->id}")->assertOk()->assertJsonCount(3, 'rows')->assertJsonPath('chapter.key', "s{$s->id}")
@@ -217,7 +217,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $id = $post(['notice_id' => $n->id, 'reason' => 'lost'])->assertCreated()->json('resolution.id');
         $post(['notice_id' => $n->id, 'label_scan_id' => null, 'reason' => 'with_po_box', 'note' => 'they have it'])->assertCreated()->assertJsonPath('resolution.id', $id);
         $post(['label_scan_id' => $s->id, 'reason' => 'not_ours'])->assertCreated()->assertJsonPath('resolution.by', 'Admin');
-        $this->getJson('/admin/mailbox-check')->assertJsonPath('unresolved', ['missing' => 0, 'unannounced' => 0, 'charged_gap' => 0])->assertJsonPath('chapters.0.counts.resolved', 2)->assertJsonPath('chapters.0.level', 'ok');
+        $this->getJson('/admin/mailbox-check')->assertJsonPath('unresolved', ['missing' => 0, 'unannounced' => 0, 'probable' => 0, 'charged_gap' => 0])->assertJsonPath('chapters.0.counts.resolved', 2)->assertJsonPath('chapters.0.level', 'ok');
         $this->getJson("/admin/mailbox-check/s{$s->id}")->assertJsonFragment(['reason' => 'with_po_box', 'note' => 'they have it']);
         $this->deleteJson("/admin/mailbox-check/resolutions/{$id}")->assertOk();
         $this->getJson('/admin/mailbox-check/flags')->assertJsonPath('rows.0.id', "n{$n->id}");
@@ -480,6 +480,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
         $flags = $this->actingAs($this->admin)->getJson('/admin/mailbox-check/flags')->json('rows');
         $this->assertSame([["n1", 'missing'], ["c{$late->id}", 'probable']], array_map(fn ($r) => [$r['id'], $r['status']], $flags));
         $this->assertSame('1ZBBBB999912345678', $flags[1]['notice']['tracking']);
+        $this->getJson('/admin/mailbox-check')->assertJsonPath('unresolved', ['missing' => 1, 'unannounced' => 0, 'probable' => 1, 'charged_gap' => 0]); // one, though it shows in two chapters
         // confirmed twice in a row: the second time is what counts, even with the same words
         $this->postJson('/admin/mailbox-check/resolutions', ['label_scan_id' => $late->id, 'reason' => 'found'])->assertCreated();
         Carbon::setTestNow(now()->addHour());

@@ -510,6 +510,7 @@ class MailboxReconciler
             'unresolved'     => [
                 'missing'     => count(array_filter($flags, fn ($r) => $r['status'] === 'missing')),
                 'unannounced' => count(array_filter($flags, fn ($r) => $r['status'] === 'unannounced')),
+                'probable'    => count(array_filter($flags, fn ($r) => $r['status'] === 'probable')),
                 'charged_gap' => array_sum(array_map(fn ($c) => $c['level'] === 'pending' ? 0 : $c['counts']['charged_gap'], $recent['chapters'])),
             ],
             'next_before'    => $more ? self::iso(end($page)['cutoff']) : ($all ? null : self::iso($start)),
