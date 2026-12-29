@@ -242,7 +242,7 @@ class AdminLabelScanController extends Controller
         $timing = $this->cleanTiming($request->input('timing'));
 
         $rows = [];
-        $matcher = new LabelScanMatcher(); // the customer each label names (confident matches only)
+        $matcher = null; // the customer each label names (confident matches only): reads every customer, so only when the phone sent no lines (0.2 s a scan)
         // the same upload twice in the same instant: the unique scan_key lets one in, the other gets its row
         $create = function (array $values) {
             try {
@@ -270,7 +270,7 @@ class AdminLabelScanController extends Controller
                 $package['match_why'] = $match['why'];
                 if ($match['status'] === 'likely') { $package['suggested_user_id'] = $match['user_id']; $match['user_id'] = null; }
             } else {
-                $match = $matcher->match($package['recipient_name'] ?? null);
+                $match = ($matcher ??= new LabelScanMatcher())->match($package['recipient_name'] ?? null);
             }
             unset($package['name_lines'], $package['passes']);
             $row = $create([

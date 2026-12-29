@@ -510,4 +510,19 @@ class MailboxVisitsTest extends LiveShoppingTestCase
         $this->assertSame([], $this->alerts('2027-03-02 20:10'));
         $this->assertSame([], $this->alerts('2027-03-02 20:20'));
     }
+
+    /** "It needs to be fast": the old matcher reads every customer (0.2 s with 2,500); a label the phone read never needs it. */
+    public function test_a_label_the_phone_read_does_not_load_every_customer(): void
+    {
+        $this->customer('Karla Modelo');
+        $visit = $this->start()->json('visit.id');
+        $this->scan($visit, ['tracking_number' => $this->ups(90), 'recipient_name' => null, 'passes' => [['name' => null, 'name_lines' => []]]]); // the finder's index is built once
+        $all = 0;
+        DB::listen(function ($q) use (&$all) { if (preg_match('/^select [`"]id[`"], [`"]name[`"], [`"]phone[`"] from [`"]users[`"]/', $q->sql)) $all++; });
+        $r = $this->scan($visit, ['tracking_number' => $this->ups(91), 'recipient_name' => 'KARLA MODELO', 'passes' => [['rotation' => 0, 'name' => 'KARLA MODELO', 'name_lines' => [['text' => 'KARLA MODELO', 'score' => 0.98, 'source' => 'ocr']]]]])->assertCreated();
+        $this->assertSame('matched', $r->json('data.0.match_status'));
+        $this->assertSame(0, $all);
+        $this->scan($visit, ['tracking_number' => $this->ups(92), 'recipient_name' => 'KARLA MODELO'])->assertCreated()->assertJsonPath('data.0.match_status', 'matched'); // no lines: as before
+        $this->assertSame(1, $all);
+    }
 }
