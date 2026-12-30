@@ -187,4 +187,15 @@ class LabelScanLocalReadTest extends LiveShoppingTestCase
         app()->forgetInstance('customer-finder.at'); // createQuietly fires no model events
         $this->assertSame('ambiguous', CustomerNameMatch::labelMatch('BOXLY Erick Gomez')['status'], 'two people, two phones: ask');
     }
+
+    public function test_a_store_name_is_never_a_customer_even_if_it_was_remembered(): void
+    {
+        $u = User::factory()->create(['role' => 'customer', 'name' => 'Karla Modelo Prueba']);
+        \App\Models\LabelNameAlias::remember('ULTA BEAUTY', $u->id);
+        $this->assertDatabaseCount('label_name_aliases', 0);
+        \App\Models\LabelNameAlias::create(['name_key' => 'ulta beauty', 'user_id' => $u->id, 'count' => 3, 'last_seen_at' => now()]); // from before
+        $this->assertNull(\App\Services\CustomerNameMatch::labelMatch('Ulta Beauty')['user_id']);
+        \App\Models\LabelNameAlias::remember('KARLITA MODELITO', $u->id);
+        $this->assertSame($u->id, \App\Services\CustomerNameMatch::labelMatch('Karlita Modelito')['user_id']);
+    }
 }

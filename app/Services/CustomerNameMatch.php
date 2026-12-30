@@ -148,7 +148,7 @@ class CustomerNameMatch
     /** Remembered names for these keys: key → [['user_id' => …, 'count' => …], …]. */
     public static function aliasRows(array $keys): array
     {
-        $keys = array_values(array_unique(array_filter($keys)));
+        $keys = array_values(array_unique(array_filter($keys, fn ($k) => $k && ! \App\Models\LabelNameAlias::isStore($k))));
         if (! $keys) return [];
         $out = [];
         foreach (\App\Models\LabelNameAlias::whereIn('name_key', $keys)->get(['name_key', 'user_id', 'count']) as $r) {
