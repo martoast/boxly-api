@@ -730,7 +730,7 @@ class MailboxReconciler
 
     /**
      * In one look (one read): what waits, what is missing and how the last pickups went. $going: visits still open, whose pickup has no result yet.
-     * A package missing without a number is only counted (`missing_more`): charged and not here, or counted by hand and not found, before the receipt says it.
+     * done: false while it is being scanned with the everyday scanner, or nobody has scanned it yet. A package missing without a number is only counted (`missing_more`): charged and not here, or counted by hand and not found, before the receipt says it.
      */
     public function overview(array $going = [], int $last = 4): array
     {
@@ -747,7 +747,7 @@ class MailboxReconciler
             // by numbers when there are any; else what was charged; else what he could not find
             $lost = ! $done ? 0 : max($n['missing'], $n['charged_gap'], $n['charged'] === null && $c['mode'] === 'counts' ? array_sum(array_column($c['visits'], 'left_count')) : 0);
             $more += $lost - ($done ? $n['missing'] : 0);
-            if (count($lines) < $last) $lines[] = ['key' => $c['key'], 'at' => $c['last_scan_at'] ?? $c['to'], 'by' => $c['scanned_by'], 'scanned' => $n['scanned'], 'missing' => $lost, 'done' => $done];
+            if (count($lines) < $last) $lines[] = ['key' => $c['key'], 'started_at' => $c['first_scan_at'], 'at' => $c['last_scan_at'] ?? $c['to'], 'by' => $c['scanned_by'], 'announced' => $n['announced'], 'scanned' => $n['scanned'], 'missing' => $lost, 'done' => $done];
         }
 
         return ['waiting' => ['state' => $waiting['state'], 'count' => $waiting['count']],

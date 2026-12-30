@@ -303,6 +303,18 @@ class SeesAllWarehousesTest extends LiveShoppingTestCase
         $this->assertCount(1, $look()->json('missing'));
     }
 
+    public function test_a_pickup_scanned_with_the_everyday_scanner_shows_as_it_goes(): void
+    {
+        $erick = $this->erick();
+        $mau = $this->everybodyElse()['mau'];
+        foreach (range(1, 4) as $i) $this->notice('1ZTEST00000000000' . $i, "2027-03-02 0{$i}:00:00");
+        foreach (range(1, 3) as $i) $this->scan('san_diego', '1ZTEST00000000000' . $i, $mau);
+        $look = fn () => $this->actingAs($erick)->getJson('/employee/mailbox-check/overview')->assertOk();
+        $look()->assertJsonPath('visits', [])->assertJsonPath('last.0.done', false)->assertJsonPath('last.0.scanned', 3)->assertJsonPath('last.0.announced', 4)->assertJsonPath('last.0.by', 'Mau Prueba')->assertJsonPath('last.0.missing', 0)->assertJsonPath('missing', []);
+        Carbon::setTestNow('2027-03-02 20:31:00'); // half an hour without another one: it is over
+        $look()->assertJsonPath('last.0.done', true)->assertJsonPath('last.0.missing', 1)->assertJsonCount(1, 'missing');
+    }
+
     public function test_missing_without_a_number_is_counted(): void
     {
         $erick = $this->erick();
