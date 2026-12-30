@@ -109,13 +109,13 @@ class MailboxAlerts
         foreach ($this->check->recent(10) as $c) {
             $over = array_filter($c['visits'], fn ($v) => $v['over']);
             array_push($placed, ...array_column($c['visits'], 'id'));
-            // HE SAID HE CANNOT FIND THEM: told at once, without waiting for the receipt
-            $left = array_filter($over, fn ($v) => $v['left_count'] > 0 && ! in_array($v['id'], $toldVisits, true) && ! in_array($v['pickup_id'], $toldPickups, true) && $news($this->ts($v['finished_at'])));
+            // HE SAID HE CANNOT FIND THEM, or the counter gave him fewer and does not have the others: told at once, without waiting for the receipt
+            $left = array_filter($over, fn ($v) => ($v['left_count'] > 0 || $this->gaveFewer($v)) && ! in_array($v['id'], $toldVisits, true) && ! in_array($v['pickup_id'], $toldPickups, true) && $news($this->ts($v['finished_at'])));
             // nobody finished it: with as many scanned as he counted (on the everyday scanner, before or after it) they are not missing
-            if ($left && $c['counts']['scanned'] >= array_sum(array_column($over, 'counted'))) $left = array_filter($left, fn ($v) => ! $this->closedItself($v));
+            if ($left && $c['counts']['scanned'] >= array_sum(array_column($over, 'counted'))) $left = array_filter($left, fn ($v) => ! $this->closedItself($v) || $this->gaveFewer($v));
             if ($left) {
                 $ids = array_column($c['pickups'], 'id');
-                $events[] = ['key' => 'pickup:v' . min(array_column($left, 'id')), 'kind' => 'pickup', 'alert' => $this->pickupAlert($c, false, array_sum(array_column($left, 'left_count'))),
+                $events[] = ['key' => 'pickup:v' . min(array_column($left, 'id')), 'kind' => 'pickup', 'alert' => $this->pickupAlert($c, false, array_sum(array_column($left, 'left_count')), $left),
                     'refs' => ['pickups' => $ids, 'scans' => $ids ? [] : $c['scan_ids'], 'visits' => array_values(array_column($over, 'id')), 'no_receipt' => false]];
                 continue;
             }
@@ -184,15 +184,26 @@ class MailboxAlerts
         return $lines;
     }
 
+    /**
+     * The counter does not have all it announced. Without numbers in the notices nothing else would say so, and the team wants to know
+     * (config mailbox.tell_fewer).
+     */
+    private function gaveFewer(array $v): bool
+    {
+        return config('mailbox.tell_fewer') && $v['clerk_answer'] === 'not_there' && $v['counted'] > 0 && $v['expected'] > $v['counted'];
+    }
+
     private function closedItself(array $v): bool
     {
         return $this->ts($v['finished_at']) - $this->ts($v['started_at']) >= MailboxVisits::OPEN_FOR;
     }
 
-    /** $left: packages he counted and says he cannot find (a guided pickup), told right after he finished. */
-    private function pickupAlert(array $c, bool $late, int $left = 0): array
+    /** $left: packages he counted and says he cannot find (a guided pickup), told right after he finished. $visits: the ones it is about; with nothing left, the counter gave fewer. */
+    private function pickupAlert(array $c, bool $late, int $left = 0, array $visits = []): array
     {
         $n = $c['counts'];
+        $fewer = $visits && ! $left ? array_sum(array_map(fn ($v) => $v['expected'] - $v['counted'], $visits)) : 0;
+        $left = $left ?: $fewer;
         $red = $left || $c['level'] === 'red';
         $last = end($c['pickups']) ?: null;
         $day = $this->day($last['picked_up_at'] ?? $c['first_scan_at']);
@@ -208,6 +219,7 @@ class MailboxAlerts
             $lines[] = 'Se recogió y pasó más de un día sin que se escaneara ningún paquete en San Diego.';
         } elseif ($red) {
             $subject = ($gone === 1 ? 'Falta ' : 'Faltan ') . $this->packages($gone) . " de la recolección del {$day}";
+            if ($fewer) $subject = "El buzón no nos dio {$fewer} de los {$this->packages(array_sum(array_column($visits, 'expected')))} avisados ({$day})";
             if ($n['charged_gap'] > 0) $lines[] = "El buzón cobró {$this->packages($n['charged'])} y escaneamos {$n['scanned']}.";
         } else {
             $subject = "No llegó el recibo de la recolección del {$day}";

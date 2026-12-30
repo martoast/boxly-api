@@ -155,7 +155,8 @@ class MailboxVisits
     /** Is there something to tell the team the moment it ends? With two people the other phone may still hold labels: half an hour is waited. */
     public function tells(MailboxVisit $v): bool
     {
-        return self::gaveNone($v->expected, $v->counted, $v->clerk_answer, $v->result) || ($v->left_count > 0 && count($v->people) < 2);
+        return self::gaveNone($v->expected, $v->counted, $v->clerk_answer, $v->result) || ($v->left_count > 0 && count($v->people) < 2)
+            || (! $v->left_count && $v->clerk_answer === 'not_there' && $v->expected > $v->counted);
     }
 
     /**

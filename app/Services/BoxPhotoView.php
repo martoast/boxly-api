@@ -48,7 +48,8 @@ class BoxPhotoView
         // one that was taken again has the place of the first one
         $before = $photos->whereNotNull('replaced_by_id')->keyBy('replaced_by_id');
         $first = function (OrderBoxPhoto $p) use ($before) { while ($old = $before[$p->id] ?? null) $p = $old; return $p; };
-        $live = $photos->reject->trashed()->sortBy(fn ($p) => [(($f = $first($p))->taken_at ?? $f->created_at)->getTimestamp(), $f->id])->values();
+        // the packed box first, then its things as they were taken: the same order for the staff and the customer
+        $live = $photos->reject->trashed()->sortBy(fn ($p) => [$p->packed() ? 0 : 1, (($f = $first($p))->taken_at ?? $f->created_at)->getTimestamp(), $f->id])->values();
         [$replaced, $deleted] = $photos->filter->trashed()->sortBy('id')->values()->partition(fn ($p) => (bool) $p->replaced_by_id);
         $open = $holds->whereNull('resolved_at');
         $anyBox = $open->contains(fn ($h) => ! isset($boxes[$h->box_number ?? 0])); // it does not say which box: none is shown
@@ -149,7 +150,7 @@ class BoxPhotoView
             'boxes' => array_values(array_map(fn ($b) => $this->box($b), $o['boxes'])),
             'no_box' => $o['no_box'] ? $this->progress($o['no_box']) : null, // an order without boxes yet: its photos are the `unassigned` ones
             'unassigned' => $o['unassigned']->count(),
-            'unassigned_thumb' => ($p = $o['unassigned']->last()) ? $this->thumb($p) : null,
+            'unassigned_thumb' => ($p = $o['unassigned']->first(fn ($p) => $p->packed()) ?? $o['unassigned']->last()) ? $this->thumb($p) : null,
             'needs_check' => $o['unassigned']->filter(fn ($p) => $p->needs_check || $p->box_number !== null)->count(),
             'holds' => $o['holds']->whereNull('resolved_at')->map(fn ($h) => $this->hold($h))->values(),
         ];
@@ -236,10 +237,10 @@ class BoxPhotoView
 
     // ---- the customer -----------------------------------------------------------------------------
 
-    /** What the customer sees of their own order, the packed box first in each: no names, no notes, nothing about hidden photos, and never the original (it says where it was taken). */
+    /** What the customer sees of their own order: no names, no notes, nothing about hidden photos, and never the original (it says where it was taken). */
     public function forCustomer(array $o): array
     {
-        $boxes = array_map(fn ($b) => ['number' => $b['number'], 'label' => $b['label'], 'photos' => $b['visible']->filter(fn ($p) => $this->jpegPath($p))->sortBy(fn ($p) => $p->packed() ? 0 : 1)->map(fn ($p) => [
+        $boxes = array_map(fn ($b) => ['number' => $b['number'], 'label' => $b['label'], 'photos' => $b['visible']->filter(fn ($p) => $this->jpegPath($p))->map(fn ($p) => [
             'id' => $p->id, 'url' => $this->url($this->jpegPath($p)), 'thumb_url' => $this->thumb($p), 'width' => $p->width, 'height' => $p->height,
             'taken_at' => $p->taken_at?->toIso8601String(), 'created_at' => $p->created_at->toIso8601String(), 'time_label' => $p->taken_at ? 'Tomada' : 'Recibida',
         ])->values()], $o['boxes']);

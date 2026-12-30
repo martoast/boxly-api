@@ -1435,7 +1435,8 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $packed = $this->photo($o, 1, ['kind' => 'packed']);
         $this->assertSame([true, true, 1], $this->state($o));
         $d = $this->detail($o);
-        $this->assertSame([[], 'packed', 'table'], [$d['boxes'][0]['changes'], $d['boxes'][0]['photos'][8]['kind'], $d['boxes'][0]['photos'][0]['kind']]);
+        $this->assertSame([[], 'packed', 'table', 'table'], [$d['boxes'][0]['changes'], $d['boxes'][0]['photos'][0]['kind'], $d['boxes'][0]['photos'][1]['kind'], $d['boxes'][0]['photos'][8]['kind']], 'the packed box first, for everybody');
+        $this->assertSame(array_column($d['boxes'][0]['photos'], 'id'), $this->sees($o)[1]);
         $u = $this->updates()[0];
         $this->assertSame([$packed->id, 9, false, null, null], [$u['main_photo']['id'], $u['photo_count'], $u['order_complete'], $u['ready_at'], $d['order']['notify_at']], 'box 2 is missing');
 
@@ -1447,12 +1448,32 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $this->assertSame([true, '2026-12-30T01:16:00+00:00'], [$this->updates()[0]['order_complete'], $this->updates()[0]['ready_at']]);
 
         // another one chosen by the staff; and the customer sees them all, the packed box first
-        $first = $d['boxes'][0]['photos'][0]['id'];
+        $first = $d['boxes'][0]['photos'][1]['id'];
         $this->assertSame([$packed->id, $first], array_slice($this->sees($o)[1], 0, 2));
         $this->assertCount(9, $this->sees($o)[1]);
         $this->actingAs($this->admin)->patchJson("/admin/box-photos/{$first}", ['main' => true])->assertOk();
         $this->assertSame($first, $this->updates()[0]['main_photo']['id']);
         $this->assertStringNotContainsString('confirmed', $this->actingAs($o->user)->getJson("/orders/{$o->id}/box-photos")->getContent());
+    }
+
+    /** The customer's order page: "Tu caja ya está empacada" only when every box is, none is in review, and it is paid. */
+    public function test_the_customers_order_says_when_everything_is_packed(): void
+    {
+        Schema::create('order_arrival_images', function (Blueprint $t) { $t->id(); $t->foreignId('order_id'); $t->timestamps(); });
+        $o = $this->order($this->customer(), ['Large', 'Medium'], ['status' => 'paid']);
+        $packed = fn () => $this->actingAs($o->user)->getJson("/orders/{$o->id}")->assertOk()->assertJsonMissingPath('data.user')->json('data.boxes_packed');
+        $this->assertFalse($packed());
+        $this->finish($o, 1);
+        $this->assertFalse($packed(), 'box 2 is missing');
+        $p = $this->finish($o, 2);
+        $this->assertTrue($packed());
+        $this->actingAs($this->admin)->postJson("/admin/orders/{$o->id}/box-photos/holds", ['box_number' => 2, 'reason' => 'baterias', 'photo_ids' => [$p->id]])->assertStatus(201);
+        $this->assertFalse($packed(), 'in review: nothing is said of it, nor that it is ready');
+        OrderBoxHold::query()->update(['resolved_at' => now(), 'resolution' => 'enviar']);
+        OrderBoxPhoto::query()->update(['hold_id' => null]);
+        $this->assertTrue($packed());
+        $o->updateQuietly(['status' => 'awaiting_payment']);
+        $this->assertFalse($packed());
     }
 
     public function test_changes_afterwards_keep_it_done_and_are_written_down(): void

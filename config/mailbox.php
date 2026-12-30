@@ -29,9 +29,15 @@ return [
     'alert_email' => env('MAILBOX_ALERT_EMAIL', 'contact@boxly.mx'),
 
     /*
-     * rails: the guided pickup as the warehouse's start page. "on": everybody; "admins": only admins, to look at it first; empty: off,
-     * the screens stay as they are. Turned off with a pickup half done, that one can still be finished.
+     * tell_fewer: the counter gave fewer packages than it announced and says it does not have the others: the team gets the mail, once,
+     * even when the notices had no tracking numbers.
      */
-    'rails' => env('MAILBOX_RAILS', ''),
+    'tell_fewer' => (bool) env('MAILBOX_TELL_FEWER', true),
+
+    /*
+     * rails: the guided pickup as the warehouse's start page. "on": everybody; "admins": only admins, to look at it first (the default
+     * since the release of 2026-12-29); "off": the screens stay as they are. Turned off with a pickup half done, that one can still be finished.
+     */
+    'rails' => env('MAILBOX_RAILS', 'admins'),
 
 ];

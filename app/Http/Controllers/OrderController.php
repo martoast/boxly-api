@@ -199,6 +199,10 @@ class OrderController extends Controller
             Order::STATUS_PACKAGES_COMPLETE
         ]);
 
+        // "Tu caja ya está empacada": every box photographed and closed, and none in review. Orders stay 'paid' after shipping too
+        $orderData['boxes_packed'] = $order->status === Order::STATUS_PAID
+            && rescue(fn () => (bool) app(\App\Services\BoxPhotoView::class)->load($order->newCollection([$order]))->first()['complete'], false);
+
         return response()->json([
             'success' => true,
             'data' => $orderData

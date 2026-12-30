@@ -261,6 +261,7 @@ class MailboxVisitsTest extends LiveShoppingTestCase
 
     public function test_the_switch_and_who(): void
     {
+        $this->assertSame('admins', (require config_path('mailbox.php'))['rails'], 'released to the admins first, without an environment variable');
         config(['mailbox.rails' => '']);
         $this->actingAs($this->mau)->getJson(self::URL . '/current')->assertJsonPath('enabled', false);
         $this->start()->assertForbidden();
@@ -578,6 +579,45 @@ class MailboxVisitsTest extends LiveShoppingTestCase
             $this->assertStringContainsString('ninguno', $mail->last()->render());
             $this->finish($id);
             foreach ([1, 26, 38] as $h) $this->assertSame([], $this->alerts(MailboxVisit::find($id)->finished_at->addHours($h)->format('Y-m-d H:i:s')), "{$h} h later");
+        }
+    }
+
+    /** 12 announced, 9 given, "they don't have them": the team knows it at once and once, with numbers in the notices or without them. */
+    public function test_the_counter_gave_him_fewer_is_told_once(): void
+    {
+        foreach ([true, false] as $k => $numbers) {
+            MailboxAlert::query()->delete();
+            MailboxNotice::query()->delete();
+            $this->alertsBegan();
+            Carbon::setTestNow($numbers ? '2027-03-02 20:00:00' : '2027-03-09 20:00:00');
+            $this->notices(12, now()->subHours(3)->format('Y-m-d H:i'), $numbers);
+            $id = $this->start()->json('visit.id');
+            $this->step($id, ['counted' => 9, 'clerk_answer' => 'not_there', 'scanning' => true]);
+            foreach (range(1, 9) as $i) $this->scan($id, ['tracking_number' => $this->ups($i + 50 * $k)])->assertCreated();
+            $this->finish($id)->assertJsonPath('visit.result', 'complete')->assertJsonPath('visit.left_count', 0);
+            $mail = Mail::sent(MailboxAlertMail::class);
+            $this->assertCount($k + 1, $mail);
+            $a = $mail->last()->alert;
+            $this->assertSame('El buzón no nos dio 3 de los 12 paquetes avisados (' . ($numbers ? 2 : 9) . ' mar)', $a['subject']);
+            $this->assertContains('El buzón había avisado de 12 y le dio 9 a Mau: en el mostrador dijeron que no tienen los demás.', $a['lines']);
+            $this->assertSame($numbers ? [$this->ups(10), $this->ups(11), $this->ups(12)] : [], $a['missing']);
+            $mail->last()->render();
+            $this->finish($id);
+            $this->receipt(now()->addMinute()->format('Y-m-d H:i:s'), 9); // it comes after, and adds up
+            foreach ([1, 26, 38] as $h) $this->assertSame([], $this->alerts(MailboxVisit::find($id)->finished_at->addHours($h)->format('Y-m-d H:i:s')), "{$h} h later");
+        }
+
+        // they gave him the rest, or the team does not want it: nothing
+        foreach ([['rest_given', true], ['not_there', false]] as $k => [$answer, $on]) {
+            config(['mailbox.tell_fewer' => $on]);
+            Carbon::setTestNow('2027-03-' . (16 + 7 * $k) . ' 20:00:00');
+            MailboxNotice::query()->delete();
+            $this->notices(3, now()->subHours(3)->format('Y-m-d H:i'));
+            $id = $this->start()->json('visit.id');
+            $this->step($id, ['counted' => $answer === 'not_there' ? 2 : 3, 'clerk_answer' => $answer, 'scanning' => true]);
+            foreach (range(1, $answer === 'not_there' ? 2 : 3) as $i) $this->scan($id, ['tracking_number' => $this->ups($i + 200 + 50 * $k)]);
+            $this->finish($id);
+            $this->assertCount(2, Mail::sent(MailboxAlertMail::class), $answer);
         }
     }
 
