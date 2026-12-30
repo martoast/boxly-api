@@ -456,6 +456,22 @@ class AdminLabelScanController extends Controller
     }
 
     /**
+     * THE PACKAGES NOBODY HAS SAID WHOSE THEY ARE (Alex 2026-12-30: "it should be his job to know which Ximena that is"): on the home of
+     * who oversees both warehouses, until somebody does. From the day it began (config label_scans.ask_from), at most two weeks back: no old
+     * backlog. "I don't know" (needs_check) leaves it here; not a customer's, a return and Boxly's own are answers.
+     */
+    public function toAsk(Request $request)
+    {
+        $from = max(\Illuminate\Support\Carbon::parse(config('label_scans.ask_from'), 'America/Tijuana')->utc(), now()->subDays(14));
+        $rows = LabelScan::when($request->user()->onlyWarehouse(), fn ($q, $loc) => $q->where('location', $loc))->whereNull('user_id')->where('created_at', '>=', $from)
+            ->where(fn ($q) => $q->whereNull('match_status')->orWhereNotIn('match_status', ['staff', ...array_values(LabelScan::DISMISSED)]))
+            ->orderBy('id')->limit(50)->get();
+
+        return response()->json(['success' => true, 'data' => $rows->map(fn ($r) => $r->only(['id', 'recipient_name', 'tracking_number', 'carrier', 'location', 'image_url', 'created_at'])
+            + ['candidates' => MailboxVisits::likely($r->recipient_name, [$r->suggested_user_id])])]);
+    }
+
+    /**
      * THE PHONE READER'S MODEL FILES (2026-12-08). The fine-tuned recognizer learned our customers' names, so it is never a public
      * file (the app's repo is public): it lives PRIVATE in Spaces and only signed-in staff get it, through the API.
      * POST /admin/label-scans/reader-model {name, file} (admin) stores one; GET /admin|employee/label-scans/reader-model/{name}

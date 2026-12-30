@@ -640,6 +640,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::get('/', [AdminLabelScanController::class, 'index']);
             Route::get('/stats', [AdminLabelScanController::class, 'stats']);
             Route::get('/customers', [AdminLabelScanController::class, 'customers']); // name, city, id: searched on the phone
+            Route::get('/to-ask', [AdminLabelScanController::class, 'toAsk']); // nobody has said whose they are
             Route::post('/rematch', [AdminLabelScanController::class, 'rematch']);
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::post('/photo', [AdminLabelScanController::class, 'photo']); // the photo after the reading (weak signal)
@@ -758,6 +759,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::get('/', [AdminLabelScanController::class, 'index']);
             Route::get('/stats', [AdminLabelScanController::class, 'stats']);
             Route::get('/customers', [AdminLabelScanController::class, 'customers']); // name, city, id: searched on the phone
+            Route::get('/to-ask', [AdminLabelScanController::class, 'toAsk']); // nobody has said whose they are
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::post('/photo', [AdminLabelScanController::class, 'photo']); // the photo after the reading (weak signal)
             Route::put('/{labelScan}', [AdminLabelScanController::class, 'update']);

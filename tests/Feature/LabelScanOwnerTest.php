@@ -89,4 +89,23 @@ class LabelScanOwnerTest extends LiveShoppingTestCase
         $emp = User::factory()->createQuietly(['role' => 'admin', 'warehouse_location' => 'san_diego']);
         $this->actingAs($emp)->postJson("/admin/label-scans/{$s->id}/candidates")->assertOk(); // an admin sees both warehouses
     }
+
+    public function test_to_ask_lists_what_nobody_has_said_until_somebody_does(): void
+    {
+        config(['label_scans.ask_from' => now('America/Tijuana')->subDays(3)->toDateString()]);
+        $karla = $this->customer('Karla Modelo Prueba', '+525511111111');
+        $unsure = $this->scan('SANS', ['match_status' => 'ambiguous', 'needs_check' => true]); // he said "I don't know" at the scanner
+        $none = $this->scan('Karla Modelo', ['match_status' => 'none', 'location' => 'tijuana']);
+        $this->scan('Ana', ['match_status' => 'manual', 'user_id' => $karla->id]);
+        foreach (['staff', 'staff_ok', 'return', 'not_customer'] as $said) $this->scan('X', ['match_status' => $said]);
+        LabelScan::whereKey($this->scan('Old')->id)->update(['created_at' => now()->subDays(5)]);
+        $admin = $this->admin();
+        $r = $this->actingAs($admin)->getJson('/admin/label-scans/to-ask')->assertOk();
+        $this->assertSame([$unsure->id, $none->id], array_column($r->json('data'), 'id'));
+        $this->assertSame($karla->id, $r->json('data.1.candidates.0.id'));
+
+        $this->putJson("/admin/label-scans/{$unsure->id}", ['user_id' => $karla->id, 'needs_check' => false])->assertOk();
+        $this->putJson("/admin/label-scans/{$none->id}", ['dismiss' => 'return'])->assertOk();
+        $this->assertSame([], $this->getJson('/admin/label-scans/to-ask')->json('data'));
+    }
 }
