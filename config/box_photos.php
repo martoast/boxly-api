@@ -23,10 +23,10 @@ return [
     'message_url_hours' => 48,
 
     /*
-     * messages_on: customers really get the WhatsApp about their boxes (Alex decides). False: every entry of /box-photos/updates says
+     * messages_on: customers really get the WhatsApp about their boxes (Alex, 2026-12-30: yes). False: every entry of /box-photos/updates says
      * message_blocked "off", no staff screen says when the customer will be told, and the alarm below is not armed.
      */
-    'messages_on' => (bool) env('BOX_PHOTOS_MESSAGES_ON', false),
+    'messages_on' => (bool) env('BOX_PHOTOS_MESSAGES_ON', true),
 
     /* The customer is told this long after the order's last box was finished. Suite does the waiting and the sending; the screens show the time. */
     'notice_minutes' => 30,

@@ -1638,7 +1638,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $this->assertSame(['off', true, "https://boxly.test/app/orders/{$o->id}"], [$u['message_blocked'], $u['order_complete'], $u['order_url']]);
         $this->assertStringNotContainsString('avisará', $this->patchJson("/admin/orders/{$o->id}/box-photos/settings", ['message_blocked' => false])->json('message'));
         $this->assertCount(1, $this->sees($o), 'the photos do show in their account');
-        $this->assertFalse((require base_path('config/box_photos.php'))['messages_on']);
+        $this->assertTrue((require base_path('config/box_photos.php'))['messages_on']);
     }
 
     public function test_allowed_again_or_decided_starts_the_30_minutes_over(): void
