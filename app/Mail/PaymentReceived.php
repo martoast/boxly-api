@@ -160,6 +160,11 @@ class PaymentReceived extends Mailable implements ShouldQueue
      */
     private function buildFullAddress(array $address): string
     {
+        // The written address is the one on the label; the separate fields can be older.
+        if (!empty($address['full_address'])) {
+            return $address['full_address'];
+        }
+
         $parts = [];
         
         if (!empty($address['street']) && !empty($address['exterior_number'])) {

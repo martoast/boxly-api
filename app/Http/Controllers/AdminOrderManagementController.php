@@ -335,7 +335,7 @@ class AdminOrderManagementController extends Controller
             $boxEntries[] = [
                 'stripe_price_id' => $stripePrice->id,
                 'stripe_product_id' => $stripePrice->product->id,
-                'box_size' => $stripePrice->product->metadata->type ?? null,
+                'box_size' => \App\Services\BoxInvoicer::boxSize($stripePrice->product),
                 'shipping' => $stripePrice->product->metadata->shipping ?? null,
                 'box_name' => $stripePrice->product->name,
                 'box_price' => $stripePrice->unit_amount / 100,
@@ -440,7 +440,7 @@ class AdminOrderManagementController extends Controller
                         $box->update([
                             'stripe_price_id' => $stripePrice->id,
                             'stripe_product_id' => $stripePrice->product->id,
-                            'box_size' => $stripePrice->product->metadata->type ?? null,
+                            'box_size' => \App\Services\BoxInvoicer::boxSize($stripePrice->product),
                             'box_name' => $stripePrice->product->name,
                             'box_price' => $stripePrice->unit_amount / 100,
                             'currency' => strtolower($stripePrice->currency),
@@ -513,7 +513,7 @@ class AdminOrderManagementController extends Controller
                     'order_id' => $order->id,
                     'stripe_price_id' => $stripePrice->id,
                     'stripe_product_id' => $stripePrice->product->id,
-                    'box_size' => $stripePrice->product->metadata->type ?? null,
+                    'box_size' => \App\Services\BoxInvoicer::boxSize($stripePrice->product),
                     'box_name' => $stripePrice->product->name,
                     'box_price' => $stripePrice->unit_amount / 100,
                     'currency' => strtolower($stripePrice->currency),
