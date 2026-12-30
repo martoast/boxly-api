@@ -32,6 +32,14 @@ class OrderBoxPhoto extends Model
         'history'     => 'array',
     ];
 
+    /** What a photo shows: everything on the table, or the packed box. A photo from before (or without it) is 'photo': it counts as what goes in the box. */
+    const KINDS = ['table', 'packed'];
+
+    public function packed(): bool
+    {
+        return $this->kind === 'packed';
+    }
+
     /** The order, or null when it was deleted. */
     public function order(): BelongsTo
     {

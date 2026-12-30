@@ -22,8 +22,17 @@ return [
     /* …except the ones Suite gets for the customer's WhatsApp, which fetches them later. */
     'message_url_hours' => 48,
 
-    /* The customer is told this long after the order's last photo. Suite does the waiting and the sending; the screens show the time. */
+    /*
+     * messages_on: customers really get the WhatsApp about their boxes (Alex decides). False: every entry of /box-photos/updates says
+     * message_blocked "off", no staff screen says when the customer will be told, and the alarm below is not armed.
+     */
+    'messages_on' => (bool) env('BOX_PHOTOS_MESSAGES_ON', false),
+
+    /* The customer is told this long after the order's last box was finished. Suite does the waiting and the sending; the screens show the time. */
     'notice_minutes' => 30,
+
+    /* A box ready to be told and still not told this long after the order was finished: one mail to hold_email (boxly:box-photo-alarm). */
+    'alarm_minutes' => 90,
 
     /* Who gets the mail when a box is marked "Revisar: puede que no se pueda enviar". Empty: nobody. */
     'hold_email' => env('BOX_PHOTOS_HOLD_EMAIL', 'contact@boxly.mx'),

@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Order;
 use App\Models\OrderBox;
+use App\Models\OrderBoxCheck;
 use App\Models\OrderBoxHold;
 use App\Models\OrderBoxPhoto;
 use App\Models\OrderBoxPhotoSetting;
@@ -19,8 +20,8 @@ use Illuminate\Support\Facades\Schema;
  * A box is a NUMBER, 1..N (BoxMatch::boxes). The rows of order_boxes are deleted and recreated on every re-bill, so WHOEVER CHANGES THEM does,
  * inside its own transaction:
  *   $before = $photos->boxesLocked($order);  … change the rows …  $photos->rearrange($order, $before, 'rebilled');
- * and whoever merges an order into another calls merge() before deleting it. The photos, the "customer told" marks and the holds of a box
- * move together. What cannot be told for sure is left without a box, with needs_check and the name of the box it had.
+ * and whoever merges an order into another calls merge() before deleting it. The photos, the "customer told" marks, the holds and the
+ * "sí, es todo" of a box move together. What cannot be told for sure is left without a box, with needs_check and the name of the box it had.
  */
 class BoxPhotos
 {
@@ -56,7 +57,14 @@ class BoxPhotos
     {
         return OrderBoxPhoto::withTrashed()->where('order_id', $orderId)->lockForUpdate()->get()->toBase()
             ->concat(OrderBoxPhotoUpdate::where('order_id', $orderId)->lockForUpdate()->get())
-            ->concat(OrderBoxHold::where('order_id', $orderId)->lockForUpdate()->get());
+            ->concat(OrderBoxHold::where('order_id', $orderId)->lockForUpdate()->get())
+            ->concat($this->checksReady() ? OrderBoxCheck::where('order_id', $orderId)->lockForUpdate()->get() : []);
+    }
+
+    /** False only while a deploy's migration has not run yet: billing and the lists work without it. */
+    public function checksReady(): bool
+    {
+        return Schema::hasTable('order_box_checks');
     }
 
     /** The order's boxes changed. $what: rebilled | edited | cleared (for the photo's history). */
@@ -102,6 +110,8 @@ class BoxPhotos
                     && ! collect($row->history)->contains('what', 'moved')) { // "without a box" said by a person stays so
                     // taken before the order had any box, and it got exactly one: that is the box
                     $changed = $this->putIn($row, $order, reset($after), $what) || $changed;
+                } elseif ($billedAgain && count($after) === 1 && $row instanceof OrderBoxCheck && ! $row->was_box) {
+                    $changed = $this->putIn($row, $order, reset($after), $what) || $changed; // said before the order had its one box
                 }
             }
             if ($settings?->last_boxes) $settings->update(['last_boxes' => null]);
@@ -222,6 +232,8 @@ class BoxPhotos
         foreach ([min($source->id, $target->id), max($source->id, $target->id)] as $id) Order::whereKey($id)->lockForUpdate()->value('id');
         $boxes = $this->boxesLocked($source);
         $billed = (bool) $this->boxesLocked($target);
+        // said of an order without boxes: together with the other one's things it is not "everything" any more
+        if ($this->checksReady()) OrderBoxCheck::whereIn('order_id', [$source->id, $target->id])->whereNull('box_number')->whereNull('was_box')->whereNull('undone_at')->update(['undone_at' => now()]);
         $rows = $this->rows($source->id);
         $old = OrderBoxPhotoSetting::whereKey($source->id)->lockForUpdate()->first();
         foreach ($rows as $row) {
@@ -262,6 +274,7 @@ class BoxPhotos
         OrderBoxPhoto::withTrashed()->where('order_id', $order->id)->update($of);
         OrderBoxPhotoUpdate::where('order_id', $order->id)->update(['order_number' => $order->order_number]); // it keeps WHO was told
         OrderBoxHold::where('order_id', $order->id)->update($of);
+        if ($this->checksReady()) OrderBoxCheck::where('order_id', $order->id)->update($of);
     }
 
     /** The order was given to another customer (it was opened under the wrong name): who sees its photos changes, and that is written down. */
@@ -278,6 +291,7 @@ class BoxPhotos
                 ->forceFill(['customer_id' => $order->user_id, 'customer_name' => $now])->save();
         }
         OrderBoxHold::where('order_id', $order->id)->update(['customer_id' => $order->user_id, 'customer_name' => $now]); // what was told keeps WHO was told
+        if ($this->checksReady()) OrderBoxCheck::where('order_id', $order->id)->update(['customer_id' => $order->user_id, 'customer_name' => $now]);
         if ($photos->isNotEmpty()) $this->touch($order->id);
     }
 
@@ -315,9 +329,40 @@ class BoxPhotos
         return OrderBoxPhotoSetting::whereKey($orderId)->lockForUpdate()->first();
     }
 
-    /** What the customer would see of this order changed: their message waits its minutes again. */
-    public function touch(int $orderId): void
+    /**
+     * What the customer would see of this order changed (call it when all of it is saved). ready_at: the moment its last box was finished; it stays
+     * while the order is complete. $again: allowed after "no avisar", its minutes start over.
+     */
+    public function touch(int $orderId, bool $again = false): void
     {
-        $this->settings($orderId)->update(['photos_changed_at' => now()]);
+        $settings = $this->settings($orderId);
+        $settings->photos_changed_at = now();
+        if ($this->checksReady()) {
+            $complete = app(BoxPhotoView::class)->load(Order::whereKey($orderId)->get(), locked: true)[0]['complete'] ?? false;
+            $settings->ready_at = $complete ? (($again ? null : $settings->ready_at) ?? now()) : null;
+        }
+        $settings->save();
+    }
+
+    // ---- "Sí, es todo" ------------------------------------------------------------------------------
+
+    /** What was said of this box and still counts; $number null: of an order without boxes. */
+    public function check(int $orderId, ?int $number): ?OrderBoxCheck
+    {
+        return OrderBoxCheck::where('order_id', $orderId)->where('box_number', $number)->when($number === null, fn ($q) => $q->whereNull('was_box'))->whereNull('undone_at')->orderByDesc('id')->first();
+    }
+
+    /**
+     * A photo was added to a box, removed from it, restored or taken again (saved already, its order held): written down on what was said of the box,
+     * which stays said. Only when every photo of its things was removed and others are added does it have to be said again.
+     */
+    public function noted(OrderBoxPhoto $photo, int $orderId, ?int $number, string $what, array $by = []): void
+    {
+        if (! $this->checksReady() || ! $check = $this->check($orderId, $number)) return;
+        $others = OrderBoxPhoto::where('order_id', $orderId)->where('box_number', $number)->whereKeyNot($photo->id)->get();
+        if ($what === 'added' && $photo->packed() && ! $others->contains->packed()) return; // the last step, not a change
+        if ($what === 'added' && ! $photo->packed() && ! $others->contains(fn ($p) => ! $p->packed())) $check->undone_at = now();
+        $check->history = [...($check->history ?? []), ['at' => now()->toIso8601String(), 'what' => $what, 'photo' => $photo->id, 'by' => auth()->id()] + $by + ['by_name' => $photo->who()]];
+        $check->save();
     }
 }

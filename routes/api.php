@@ -670,6 +670,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::post('/box-photos/{photo}/restore', [AdminBoxPhotoController::class, 'restore'])->whereNumber('photo');
         Route::get('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'show'])->whereNumber('order');
         Route::post('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'store'])->whereNumber('order');
+        Route::post('/orders/{order}/box-photos/confirm', [AdminBoxPhotoController::class, 'confirm'])->whereNumber('order');
         Route::patch('/orders/{order}/box-photos/settings', [AdminBoxPhotoController::class, 'settings'])->whereNumber('order');
         Route::post('/orders/{order}/box-photos/holds', [AdminBoxPhotoController::class, 'hold'])->whereNumber('order');
         Route::patch('/box-photos/holds/{hold}', [AdminBoxPhotoController::class, 'resolveHold'])->whereNumber('hold'); // admins only: a person decides
@@ -779,6 +780,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::post('/box-photos/{photo}/restore', [AdminBoxPhotoController::class, 'restore'])->whereNumber('photo');
         Route::get('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'show'])->whereNumber('order');
         Route::post('/orders/{order}/box-photos', [AdminBoxPhotoController::class, 'store'])->whereNumber('order');
+        Route::post('/orders/{order}/box-photos/confirm', [AdminBoxPhotoController::class, 'confirm'])->whereNumber('order');
         Route::patch('/orders/{order}/box-photos/settings', [AdminBoxPhotoController::class, 'settings'])->whereNumber('order');
         Route::post('/orders/{order}/box-photos/holds', [AdminBoxPhotoController::class, 'hold'])->whereNumber('order');
 

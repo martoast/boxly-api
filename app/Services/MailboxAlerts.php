@@ -55,11 +55,12 @@ class MailboxAlerts
 
     // ---- sending, once ----------------------------------------------------------------------------
 
-    private function tell(array $e): string
+    /** @param array $e {key, kind, refs, alert}. $to: another address (the box photos' alarm sends the same way) */
+    public function tell(array $e, ?string $to = null): string
     {
         if (! $this->claim($e)) return 'taken';
         try {
-            Mail::to(config('mailbox.alert_email'))->send(new MailboxAlertMail($e['alert']));
+            Mail::to($to ?? config('mailbox.alert_email'))->send(new MailboxAlertMail($e['alert']));
         } catch (\Throwable $error) {
             Log::error('mailbox-alerts: the alert email could not be sent', ['event' => $e['key'], 'error' => $error->getMessage()]);
             MailboxAlert::where('event_key', $e['key'])->update(['status' => 'failed']);

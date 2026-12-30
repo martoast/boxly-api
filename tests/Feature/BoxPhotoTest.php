@@ -58,7 +58,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         Schema::create('order_items', function (Blueprint $t) {
             $t->id(); $t->foreignId('order_id'); $t->string('product_name')->nullable(); $t->boolean('arrived')->default(false); $t->timestamp('arrived_at')->nullable(); $t->timestamps();
         });
-        foreach (['2026_12_08_000000_create_box_prep_bills_table', '2026_12_29_010000_create_order_box_photos_table', '2026_12_29_020000_add_replaced_by_to_order_box_photos_table'] as $m) {
+        foreach (['2026_12_08_000000_create_box_prep_bills_table', '2026_12_29_010000_create_order_box_photos_table', '2026_12_29_020000_add_replaced_by_to_order_box_photos_table', '2026_12_29_030000_create_order_box_checks_table', '2026_12_29_000000_create_mailbox_alerts_table', '2026_11_25_000000_add_customer_match_to_label_scans', '2026_12_09_000000_label_match_confidence'] as $m) {
             $this->artisan('migrate', ['--path' => "database/migrations/{$m}.php", '--force' => true]);
         }
         Mail::fake();
@@ -72,7 +72,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
                 }
             });
         }
-        config(['cashier.secret' => 'sk_test_none', 'app.frontend_url' => 'https://boxly.test']);
+        config(['cashier.secret' => 'sk_test_none', 'app.frontend_url' => 'https://boxly.test', 'box_photos.messages_on' => true]);
         $names = ['price_large' => 'Large Box', 'price_medium' => 'Medium Box', 'price_small' => 'Small Box'];
         $this->app->instance('boxly.stripe', (object) [
             'prices' => new class($names) { public function __construct(private $names) {} public function retrieve($id, $o = []) {
@@ -132,6 +132,20 @@ class BoxPhotoTest extends LiveShoppingTestCase
     private function photo(Order $order, ?int $box = null, array $over = []): OrderBoxPhoto
     {
         return OrderBoxPhoto::find($this->send($order, ($box ? ['box_number' => $box] : []) + $over)->assertStatus(201)->json('photo.id'));
+    }
+
+    private function confirm(Order $o, ?int $box = null, array $over = [])
+    {
+        return $this->actingAs($this->admin)->postJson("/admin/orders/{$o->id}/box-photos/confirm", ($box ? ['box_number' => $box] : []) + $over);
+    }
+
+    /** One photo of the table, "sí, es todo", and the packed box: that one is returned. */
+    private function finish(Order $o, ?int $box = null): OrderBoxPhoto
+    {
+        $this->photo($o, $box, ['kind' => 'table']);
+        $this->confirm($o, $box)->assertStatus(201);
+
+        return $this->photo($o, $box, ['kind' => 'packed']);
     }
 
     private function bill(Order $o, array $boxes)
@@ -585,7 +599,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $before = $this->order($this->customer('Beto'), ['Large', 'Small'], ['planned_ship_date' => '2026-12-28']);
         $old = $this->order($ana, ['Large'], ['planned_ship_date' => '2026-12-26']);
         $this->assertSame([], $this->actingAs($this->admin)->getJson('/admin/box-photos/day')->assertOk()->json('pending'), 'no photo yet: the feature has not started');
-        $this->photo($before, 2);
+        $this->finish($before, 2);
         $this->photo($today, 1);
         config(['box_photos.start_date' => '2026-12-27']);
         $r = $this->getJson('/admin/box-photos/day')->assertJsonPath('date', '2026-12-29')->assertJsonCount(1, 'orders')
@@ -593,12 +607,14 @@ class BoxPhotoTest extends LiveShoppingTestCase
             ->assertJsonPath('orders.0.boxes.1.label', 'Small 42x27x32');
         $this->assertNotNull($r->json('orders.0.boxes.0.thumb'));
         $this->assertSame([[$before->id, 1, '2026-12-28']], array_map(fn ($p) => [$p['order_id'], $p['number'], $p['ship_date']], $r->json('pending')));
+        $this->photo($before, 1); // one photo is not enough
+        $this->getJson('/admin/box-photos/day')->assertJsonCount(1, 'pending')->assertJsonPath('pending.0.photos', 1)->assertJsonPath('pending.0.done', false);
         config(['box_photos.start_date' => null]); // from the day of the first photo: the 29th
         $this->getJson('/admin/box-photos/day')->assertJsonPath('pending', []);
         $this->getJson('/admin/box-photos/day?date=29/12/2026')->assertStatus(422);
         // after midnight UTC and before midnight in Tijuana it is still the 29th; at 8 a.m. UTC it is the 30th
         $this->later(7 * 60);
-        $this->assertSame([[$today->id, 2, 2]], array_map(fn ($p) => [$p['order_id'], $p['number'], $p['boxes_total']], $this->getJson('/admin/box-photos/day')->assertJsonPath('date', '2026-12-30')->json('pending')));
+        $this->assertSame([[$today->id, 1, 2], [$today->id, 2, 2]], array_map(fn ($p) => [$p['order_id'], $p['number'], $p['boxes_total']], $this->getJson('/admin/box-photos/day')->assertJsonPath('date', '2026-12-30')->json('pending')));
     }
 
     public function test_search_by_name_phone_email_or_number(): void
@@ -688,8 +704,11 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $this->later(10);
         $b = $this->photo($o, 2);
         $second = $this->photo($o, 1);
+        $this->assertSame([false, null], [$this->updates()[0]['order_complete'], $this->updates()[0]['ready_at']], 'photos alone finish nothing');
+        $this->finish($o, 1);
+        $this->finish($o, 2);
         $u = $this->updates();
-        $this->assertSame([true, '2026-12-30T01:10:00+00:00'], [$u[0]['order_complete'], $u[0]['last_photo_at']]);
+        $this->assertSame([true, '2026-12-30T01:10:00+00:00', '2026-12-30T01:10:00+00:00'], [$u[0]['order_complete'], $u[0]['last_photo_at'], $u[0]['ready_at']]);
         $this->assertSame([], $this->updates(until: '2026-12-30T01:05:00Z'), 'its last photo is newer');
         $this->assertSame([], $this->updates(since: '2026-12-30T01:10:00Z'));
         $this->assertSame('2026-12-30T01:40:00+00:00', $this->detail($o)['order']['notify_at']);
@@ -700,7 +719,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $this->patchJson("/admin/box-photos/{$a->id}", ['main' => true])->assertOk();
         $this->assertFalse($second->fresh()->is_main);
         $this->patchJson("/admin/box-photos/{$a->id}", ['hidden' => true])->assertOk();
-        $this->assertSame($second->id, $this->updates()[0]['main_photo']['id'], 'a hidden one is not sent');
+        $this->assertTrue(OrderBoxPhoto::find($this->updates()[0]['main_photo']['id'])->packed(), 'a hidden one is not sent: the packed box again');
         $this->patchJson("/admin/box-photos/{$a->id}", ['main' => true])->assertStatus(422);
 
         $this->told($o, 1, $second)->assertStatus(201)->assertJsonPath('data.told_at', '2026-12-30T01:32:00+00:00');
@@ -1018,7 +1037,7 @@ class BoxPhotoTest extends LiveShoppingTestCase
     public function test_taking_the_empty_box_away_starts_the_30_minutes(): void
     {
         $o = $this->order($this->customer(), ['Large@20', 'Small@6']);
-        $this->photo($o, 1);
+        $this->finish($o, 1);
         $this->later(60 * 24);
         $row = OrderBox::orderBy('id')->first();
         $this->putJson("/admin/management/orders/{$o->id}", ['boxes' => [['id' => $row->id, 'stripe_price_id' => $row->stripe_price_id, 'quantity' => 1]]])->assertOk();
@@ -1348,13 +1367,14 @@ class BoxPhotoTest extends LiveShoppingTestCase
     public function test_what_the_customer_is_told_after_a_retake(): void
     {
         $o = $this->order($this->customer());
-        $old = $this->photo($o);
+        $old = $this->finish($o);
+        OrderBoxPhoto::whereKeyNot($old->id)->update(['hidden_at' => now()]);
         $this->later(20);
         $id = $this->retake($old)->json('photo.id');
-        // not told yet: the 30 minutes start again, and the new one goes
+        // not told yet: the new one goes, and the 30 minutes go on: the box was finished then
         $u = $this->updates()[0];
         $this->assertSame([$id, 1, '2026-12-30T01:20:00+00:00', null, true], [$u['main_photo']['id'], $u['photo_count'], $u['last_photo_at'], $u['told_at'], $u['order_complete']]);
-        $this->assertSame('2026-12-30T01:50:00+00:00', $this->detail($o)['order']['notify_at']);
+        $this->assertSame('2026-12-30T01:30:00+00:00', $this->detail($o)['order']['notify_at']);
         // Suite read the old one just before: its message counts for the box
         $this->told($o, 1, $old)->assertStatus(201)->assertJsonPath('data.box_number', 1);
         $this->later(60);
@@ -1386,5 +1406,307 @@ class BoxPhotoTest extends LiveShoppingTestCase
         $this->assertSame('Erick T.', $this->detail($o)['replaced'][0]['replaced']['by']);
         $this->app['auth']->forgetGuards();
         $this->post("/admin/orders/{$o->id}/box-photos", ['replaces' => $old->id], ['Authorization' => 'Bearer ' . $this->admin->createToken('suite', ['box-photos:updates'])->plainTextToken, 'Accept' => 'application/json'])->assertStatus(403);
+    }
+
+    // ---- everything that went inside: table, "sí, es todo", packed ------------------------------------
+
+    /** [done, confirmed at, packed] of a box. */
+    private function state(Order $o, int $box = 1): array
+    {
+        $b = $this->detail($o)['boxes'][$box - 1];
+        $this->assertSame($b['done'], $this->actingAs($this->admin)->getJson("/admin/box-photos/orders?search={$o->order_number}")->json('orders.0.boxes.' . ($box - 1) . '.done'), 'the list says the same');
+
+        return [$b['done'], $b['confirmed_at'] !== null, $b['packed']];
+    }
+
+    public function test_a_box_is_done_only_when_confirmed_and_packed(): void
+    {
+        $o = $this->order($this->customer(), ['Large', 'Small']);
+        $this->confirm($o, 1)->assertStatus(422)->assertJsonPath('code', 'no_photos');
+        for ($i = 0; $i < 8; $i++) $this->photo($o, 1, ['kind' => 'table']);
+        $this->assertSame([false, false, 0], $this->state($o));
+        $this->confirm($o)->assertStatus(422)->assertJsonPath('code', 'which_box');
+        $this->later(3);
+        $this->confirm($o, 1, ['client_id' => 'k1'])->assertStatus(201)->assertJsonPath('done', false)->assertJsonPath('confirmed_by', 'Erick')->assertJsonPath('order.boxes.0.confirmed_through', 'app')->assertJsonPath('message', 'Caja 1: falta la foto de la caja ya empacada.');
+        $this->later(3);
+        $this->confirm($o, 1, ['client_id' => 'k1'])->assertStatus(200)->assertJsonPath('already', true)->assertJsonPath('confirmed_at', '2026-12-30T01:03:00+00:00');
+        $this->confirm($o, 1)->assertStatus(200);
+        $this->assertSame([false, true, 0], $this->state($o));
+        $packed = $this->photo($o, 1, ['kind' => 'packed']);
+        $this->assertSame([true, true, 1], $this->state($o));
+        $d = $this->detail($o);
+        $this->assertSame([[], 'packed', 'table'], [$d['boxes'][0]['changes'], $d['boxes'][0]['photos'][8]['kind'], $d['boxes'][0]['photos'][0]['kind']]);
+        $u = $this->updates()[0];
+        $this->assertSame([$packed->id, 9, false, null, null], [$u['main_photo']['id'], $u['photo_count'], $u['order_complete'], $u['ready_at'], $d['order']['notify_at']], 'box 2 is missing');
+
+        // the 30 minutes: from the last box, also when "es todo" is what comes last (it had no signal)
+        $this->photo($o, 2, ['kind' => 'packed']);
+        $this->photo($o, 2, ['kind' => 'table']);
+        $this->later(10);
+        $this->confirm($o, 2, ['confirmed_at' => '2026-12-30T01:07:00Z'])->assertStatus(201)->assertJsonPath('done', true)->assertJsonPath('confirmed_at', '2026-12-30T01:07:00+00:00')->assertJsonPath('order.notify_at', '2026-12-30T01:46:00+00:00');
+        $this->assertSame([true, '2026-12-30T01:16:00+00:00'], [$this->updates()[0]['order_complete'], $this->updates()[0]['ready_at']]);
+
+        // another one chosen by the staff; and the customer sees them all, the packed box first
+        $first = $d['boxes'][0]['photos'][0]['id'];
+        $this->assertSame([$packed->id, $first], array_slice($this->sees($o)[1], 0, 2));
+        $this->assertCount(9, $this->sees($o)[1]);
+        $this->actingAs($this->admin)->patchJson("/admin/box-photos/{$first}", ['main' => true])->assertOk();
+        $this->assertSame($first, $this->updates()[0]['main_photo']['id']);
+        $this->assertStringNotContainsString('confirmed', $this->actingAs($o->user)->getJson("/orders/{$o->id}/box-photos")->getContent());
+    }
+
+    public function test_changes_afterwards_keep_it_done_and_are_written_down(): void
+    {
+        $o = $this->order($this->customer());
+        $packed = $this->finish($o);
+        $a = OrderBoxPhoto::where('kind', 'table')->first();
+        $this->later(10);
+        $b = $this->photo($o, 1, ['kind' => 'table', 'uploaded_by_name' => 'Mau']);
+        $new = $this->retake($a, ['kind' => 'packed'])->assertStatus(201)->assertJsonPath('photo.kind', 'table')->json('photo.id');
+        $this->deleteJson("/admin/box-photos/{$b->id}")->assertOk();
+        $this->assertSame([true, true, 1], $this->state($o));
+        $d = $this->detail($o);
+        $this->assertSame([['added', $b->id, 'Mau'], ['retaken', $new, 'Erick'], ['removed', $b->id, 'Erick']], array_map(fn ($c) => [$c['what'], $c['photo'], $c['by_name']], $d['boxes'][0]['changes']));
+        $this->assertSame(['2026-12-30T01:00:00+00:00', '2026-12-30T01:10:00+00:00'], [$d['order']['ready_at'], $d['order']['last_photo_at']]);
+
+        // the packed one taken off: undone, and back
+        $this->deleteJson("/admin/box-photos/{$packed->id}")->assertOk();
+        $this->assertSame([false, true, 0], $this->state($o));
+        $this->assertNull($this->updates()[0]['ready_at']);
+        $this->later(5);
+        $this->postJson("/admin/box-photos/{$packed->id}/restore")->assertOk();
+        $this->assertSame([true, true, 1], $this->state($o));
+        $this->assertSame('2026-12-30T01:15:00+00:00', $this->updates()[0]['ready_at']);
+        // retaken: still the packed one
+        $packed = OrderBoxPhoto::find($this->retake($packed)->assertJsonPath('photo.kind', 'packed')->json('photo.id'));
+        $this->assertSame([[true, true, 1], $packed->id], [$this->state($o), $this->updates()[0]['main_photo']['id']]);
+
+        // all of the table: undone; the undo puts it back; others in their place have to be looked at again
+        $this->deleteJson("/admin/box-photos/{$new}")->assertOk();
+        $this->assertSame([false, false, 1], $this->state($o));
+        $this->postJson("/admin/box-photos/{$new}/restore")->assertOk();
+        $this->assertSame([true, true, 1], $this->state($o));
+        $this->deleteJson("/admin/box-photos/{$new}")->assertOk();
+        $this->photo($o, 1, ['kind' => 'table']);
+        $this->assertSame([false, false, 1], $this->state($o));
+        $this->confirm($o, 1)->assertStatus(201)->assertJsonPath('done', true);
+        $this->assertSame([1, 1], [\App\Models\OrderBoxCheck::whereNotNull('undone_at')->count(), \App\Models\OrderBoxCheck::whereNull('undone_at')->count()]);
+    }
+
+    public function test_boxes_photographed_the_old_way_are_not_confirmed_and_nothing_breaks(): void
+    {
+        $o = $this->order($me = $this->customer());
+        $p = $this->photo($o); // no kind, as the first version and today's Pal send it
+        $this->assertSame([false, false, 0, null], [...$this->state($o), $this->detail($o)['boxes'][0]['photos'][0]['kind']]);
+        $this->assertSame([1 => [$p->id]], $this->sees($o));
+        $u = $this->updates()[0];
+        $this->assertSame([$p->id, 1, false, null], [$u['main_photo']['id'], $u['photo_count'], $u['order_complete'], $u['ready_at']]);
+        // finished later: one more photo, or this one was the packed box
+        $this->confirm($o)->assertStatus(201);
+        $this->patchJson("/admin/box-photos/{$p->id}", ['kind' => 'packed'])->assertOk()->assertJsonPath('photo.kind', 'packed');
+        $this->assertSame([false, false, 1], $this->state($o), 'and nothing shows what went in');
+        $this->photo($o, null, ['kind' => 'table']);
+        $this->confirm($o)->assertStatus(201)->assertJsonPath('done', true);
+        $this->send($o, ['kind' => 'video'])->assertStatus(422);
+    }
+
+    public function test_what_was_said_follows_the_box(): void
+    {
+        $o = $this->order($me = $this->customer(), ['Large@20', 'Small@6']);
+        $this->finish($o, 1);
+        $ref = $this->detail($o)['boxes'][1]['ref'];
+        $this->photo($o, 2, ['kind' => 'table']);
+        $this->bill($o, ['Small@6', 'Large@20']);
+        $this->assertSame([[false, false, 0], [true, true, 1]], [$this->state($o, 1), $this->state($o, 2)]);
+        // said without signal, before the bill
+        $this->confirm($o, 2, ['box_label' => 'Small 42x27x32', 'box_ref' => $ref])->assertStatus(201)->assertJsonPath('box_number', 1);
+        // its box is gone: a person says it again
+        $this->bill($o, ['Large@20']);
+        $this->confirm($o, 2, ['box_label' => 'Small 42x27x32', 'box_ref' => $ref])->assertStatus(422)->assertJsonPath('code', 'which_box');
+        $this->assertSame([true, true, 1], $this->state($o, 1));
+        // the bill cancelled and made again
+        $this->postJson("/admin/orders/{$o->id}/cancel-consolidation")->assertOk();
+        $this->bill($o, ['Large@20']);
+        $this->assertSame([true, true, 1], $this->state($o, 1));
+
+        // no boxes yet, and then its only one
+        $none = $this->order($me, [], ['status' => 'packages_complete']);
+        $this->finish($none);
+        $this->assertSame([true, 'Erick'], [$this->detail($none)['no_box']['done'], $this->detail($none)['no_box']['confirmed_by']]);
+        $this->assertSame([], array_filter($this->updates(), fn ($u) => $u['order_id'] === $none->id));
+        $this->bill($none, ['Large']);
+        $this->assertSame([[true, true, 1], null], [$this->state($none, 1), $this->detail($none)['no_box']]);
+        // together with another order's things it was not said of all of it
+        $a = $this->order($me, [], ['status' => 'packages_complete', 'created_at' => now()->subDay()]);
+        $b = $this->order($me, [], ['status' => 'packages_complete']);
+        $this->finish($a);
+        $this->photo($b, null, ['kind' => 'table']);
+        $this->postJson('/admin/orders/merge', ['order_ids' => [$a->id, $b->id]])->assertOk();
+        $this->assertFalse($this->detail($a)['no_box']['done']);
+    }
+
+    public function test_the_pal_confirms_only_what_a_person_said(): void
+    {
+        $o = $this->order($me = $this->customer());
+        $this->photo($o, 1, ['kind' => 'table']);
+        $mau = $this->staff('warehouse');
+        foreach ([$this->staff('shopping'), $me] as $u) foreach (['admin', 'employee'] as $ns) $this->actingAs($u)->postJson("/{$ns}/orders/{$o->id}/box-photos/confirm")->assertStatus(403);
+        $this->app['auth']->forgetGuards();
+        $pal = ['Authorization' => 'Bearer ' . $this->admin->createToken('pal')->plainTextToken];
+        $url = "/admin/orders/{$o->id}/box-photos/confirm";
+        $this->postJson($url, [], $pal)->assertStatus(422)->assertJsonPath('code', 'by_name_missing');
+        $this->postJson($url, ['by_name' => 'Erick T.'], $pal)->assertStatus(201)->assertJsonPath('confirmed_by', 'Erick T.')->assertJsonPath('order.boxes.0.confirmed_through', 'pal');
+        $this->app['auth']->forgetGuards();
+        $this->postJson($url, ['by_name' => 'x'], ['Authorization' => 'Bearer ' . $this->admin->createToken('suite', ['box-photos:updates'])->plainTextToken])->assertStatus(403);
+        $this->app['auth']->forgetGuards();
+        $two = $this->order($me);
+        $this->photo($two, 1, ['kind' => 'table']);
+        $this->actingAs($mau)->postJson("/employee/orders/{$two->id}/box-photos/confirm")->assertStatus(201)->assertJsonPath('confirmed_by', 'Mau');
+    }
+
+    public function test_how_many_packages_arrived(): void
+    {
+        $ana = $this->customer('Sandra Ejemplo');
+        $n = 0;
+        $scan = function (string $at, array $over = []) use ($ana, &$n) { $s = \App\Models\LabelScan::create($over + ['location' => 'san_diego', 'tracking_number' => '1Z' . ++$n, 'user_id' => $ana->id, 'match_status' => 'matched']); $s->forceFill(['created_at' => $at])->save(); return $s; };
+        $before = $this->order($ana, ['Large'], ['planned_ship_date' => '2026-12-22', 'status' => 'paid', 'created_at' => '2026-12-10 00:00:00']);
+        $o = $this->order($ana, ['Large', 'Small'], ['created_at' => '2026-12-23 00:00:00']);
+        $packages = fn (?Order $of = null) => $this->detail($of ?? $o)['packages'];
+        $this->assertNull($packages());
+        $scan('2026-12-20 18:00'); // went in the order before
+        $this->assertNull($packages());
+        $scan('2026-12-23 18:00', ['tracking_number' => '1Z999', 'other_tracking' => ['9400111']]);
+        $scan('2026-12-24 18:00', ['location' => 'tijuana', 'tracking_number' => '9400 111']); // the same package, there
+        $scan('2026-12-24 18:00', ['location' => 'tijuana']);
+        $scan('2026-12-24 19:00', ['match_status' => 'return']);
+        $scan('2026-12-24 19:00', ['user_id' => $this->customer('Beto')->id]);
+        $this->assertSame(2, $packages());
+        $this->getJson('/admin/box-photos/day')->assertJsonPath('orders.0.packages', 2);
+        $this->assertSame(1, $packages($before));
+        // the order before was packed at a known moment: what came later that same day is of this one
+        $scan('2026-12-22 23:00');
+        $this->assertSame(2, $packages());
+        $this->photo($before, null, ['kind' => 'table']);
+        $this->confirm($before, null, ['confirmed_at' => '2026-12-22T20:00:00Z'])->assertStatus(201);
+        $this->assertSame(3, $packages());
+
+        // not certain: no number
+        $maybe = $scan('2026-12-25 18:00', ['user_id' => null, 'match_status' => 'likely', 'suggested_user_id' => $ana->id]);
+        $this->assertNull($packages());
+        $maybe->delete();
+        $blank = $scan('2026-12-25 18:00', ['tracking_number' => null]);
+        $this->assertNull($packages());
+        $blank->delete();
+        $this->assertSame(3, $packages());
+        $other = $this->order($ana, [], ['planned_ship_date' => null, 'status' => 'collecting']);
+        $this->assertNull($packages(), 'they can be of the other open order');
+        $other->forceFill(['status' => 'cancelled'])->saveQuietly();
+        $this->assertSame(3, $packages());
+        Schema::drop('label_scans');
+        $this->assertNull($packages(), 'a help: never in the way');
+    }
+
+    public function test_no_message_to_customers_until_it_is_turned_on(): void
+    {
+        config(['box_photos.messages_on' => false]);
+        $o = $this->order($this->customer());
+        $this->finish($o);
+        $d = $this->detail($o)['order'];
+        $this->assertSame([false, null, '2026-12-30T01:00:00+00:00'], [$d['messages_on'], $d['notify_at'], $d['ready_at']]);
+        $u = $this->actingAs($this->admin)->getJson('/box-photos/updates?since=2026-12-29T00:00:00Z')->assertJsonPath('data.messages_on', false)->json('data.updates.0');
+        $this->assertSame(['off', true, "https://boxly.test/app/orders/{$o->id}"], [$u['message_blocked'], $u['order_complete'], $u['order_url']]);
+        $this->assertStringNotContainsString('avisará', $this->patchJson("/admin/orders/{$o->id}/box-photos/settings", ['message_blocked' => false])->json('message'));
+        $this->assertCount(1, $this->sees($o), 'the photos do show in their account');
+        $this->assertFalse((require base_path('config/box_photos.php'))['messages_on']);
+    }
+
+    public function test_allowed_again_or_decided_starts_the_30_minutes_over(): void
+    {
+        $o = $this->order($this->customer());
+        $p = $this->finish($o);
+        $url = "/admin/orders/{$o->id}/box-photos/settings";
+        $this->patchJson($url, ['message_blocked' => true]);
+        $this->later(60);
+        $this->patchJson($url, ['message_blocked' => false])->assertJsonPath('order.notify_at', '2026-12-30T02:30:00+00:00');
+        $id = $this->hold($o, $p);
+        $this->assertNull($this->updates()[0]['ready_at']);
+        $this->later(60);
+        $this->patchJson("/admin/box-photos/holds/{$id}", ['resolution' => 'enviar'])->assertOk();
+        $this->assertSame('2026-12-30T03:00:00+00:00', $this->updates()[0]['ready_at']);
+    }
+
+    public function test_the_alarm_when_customers_are_not_told(): void
+    {
+        config(['box_photos.messages_on' => false]);
+        $run = function () { $before = Mail::sent(\App\Mail\MailboxAlertMail::class)->count(); $this->artisan('boxly:box-photo-alarm')->run(); return Mail::sent(\App\Mail\MailboxAlertMail::class)->slice($before)->map(fn ($m) => $m->alert['subject'])->values()->all(); };
+        [$stopped, $back] = ['No se está avisando a los clientes de sus cajas', 'Ya se avisa otra vez a los clientes de sus cajas'];
+        $this->finish($this->order($this->customer('Antes')));
+        $this->later(200);
+        $this->assertSame([], $run(), 'off');
+        config(['box_photos.messages_on' => true]);
+        $this->assertSame([], $run());
+        $this->later(200);
+        $this->assertSame([], $run(), 'ready before it was turned on');
+
+        $a = $this->order($this->customer(), ['Large', 'Small']);
+        $p = $this->finish($a, 1);
+        $q = $this->finish($a, 2);
+        $this->finish($this->order($this->customer('Sin teléfono', ['phone' => null])));
+        $this->finish($blocked = $this->order($this->customer()));
+        $this->patchJson("/admin/orders/{$blocked->id}/box-photos/settings", ['message_blocked' => true]);
+        $this->later(89);
+        $this->assertSame([], $run());
+        $this->later(2);
+        // the mail fails, and is tried again by the next run; then it is one, however many runs
+        $manager = app(\Illuminate\Mail\MailManager::class, ['app' => $this->app]);
+        $this->mailFails($manager);
+        $this->later(10);
+        $this->assertSame([$stopped], $run());
+        $html = Mail::sent(\App\Mail\MailboxAlertMail::class)->last();
+        $this->assertTrue($html->hasTo('contact@boxly.mx'));
+        $this->assertStringContainsString('Hay 2 cajas listas', $html->render());
+        $this->assertStringContainsString($a->order_number, $html->render());
+        $this->later(60);
+        $this->finish($b = $this->order($this->customer()));
+        $this->later(100);
+        $this->assertSame([], $run(), 'the same stop');
+        $this->told($a, 1, $p, ['sent_at' => null]);
+        $this->told($a, 2, $q, ['sent_at' => null]);
+        $this->assertSame([], $run(), 'one still waits');
+        $this->told($b, 1, OrderBoxPhoto::latest('id')->first(), ['sent_at' => null]);
+        $this->assertSame([$back], $run());
+        $this->assertSame([], $run());
+        // and it stops again
+        $this->later(60);
+        $this->finish($this->order($this->customer()));
+        $this->later(95);
+        $this->assertSame([$stopped], $run());
+        // turned off and on: nothing from before counts
+        config(['box_photos.messages_on' => false]);
+        $run();
+        $this->later(20);
+        config(['box_photos.messages_on' => true]);
+        $this->later(200);
+        $this->assertSame([], $run());
+    }
+
+    private function mailFails($manager): void
+    {
+        Mail::shouldReceive('to')->once()->andThrow(new \RuntimeException('smtp down'));
+        $this->artisan('boxly:box-photo-alarm')->assertFailed();
+        Mail::swap(new \Illuminate\Support\Testing\Fakes\MailFake($manager));
+    }
+
+    public function test_billing_and_uploads_work_before_this_migration_has_run(): void
+    {
+        $o = $this->order($this->customer(), ['Large@20']);
+        Schema::drop('order_box_checks');
+        Schema::table('order_box_photo_settings', fn (Blueprint $t) => $t->dropIndex(['ready_at']));
+        Schema::table('order_box_photo_settings', fn (Blueprint $t) => $t->dropColumn('ready_at'));
+        $p = $this->photo($o, 1);
+        $this->bill($o, ['Large@21']);
+        $this->assertSame(1, $p->fresh()->box_number);
+        $this->getJson('/admin/box-photos/day')->assertOk()->assertJsonPath('orders.0.boxes.0.done', false);
+        $this->artisan('boxly:box-photo-alarm')->assertSuccessful();
     }
 }

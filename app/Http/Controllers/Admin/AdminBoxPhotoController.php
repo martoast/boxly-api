@@ -5,11 +5,13 @@ namespace App\Http\Controllers\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Models\OrderBox;
+use App\Models\OrderBoxCheck;
 use App\Models\OrderBoxHold;
 use App\Models\OrderBoxPhoto;
 use App\Models\OrderBoxPhotoUpdate;
 use App\Models\User;
 use App\Services\BoxMatch;
+use App\Services\BoxPackages;
 use App\Services\BoxPhotoImages;
 use App\Services\BoxPhotos;
 use App\Services\BoxPhotoView;
@@ -38,7 +40,9 @@ class AdminBoxPhotoController extends Controller
     /**
      * The orders that ship on a day with their boxes and how many photos each has. Query: date (YYYY-MM-DD, Tijuana; default today). Returns
      * orders [{order_id, order_number, customer, boxes: [{number, label, photos, visible, thumb, told_at, hold}], unassigned, needs_check, holds,
-     * last_photo_at, notify_at, told_at, message_blocked}] and pending: the boxes of the 7 days before without any photo.
+     * last_photo_at, ready_at, notify_at, told_at, message_blocked, packages}] and pending: the boxes of the 7 days before that are not done. A box
+     * is `done` when a person said "sí, es todo" (confirmed_at, confirmed_by) and there is a photo of it packed. packages: how many arrived for that
+     * customer since their order before this one, or null when it is none or not certain (BoxPackages).
      */
     public function day(Request $request)
     {
@@ -54,16 +58,36 @@ class AdminBoxPhotoController extends Controller
         $from = max($start ?? '9999', Carbon::parse($date)->subDays(7)->toDateString());
         $to = min(Carbon::parse($date)->subDay()->toDateString(), Carbon::parse($today)->subDay()->toDateString());
         if ($from <= $to) {
-            foreach ($this->view->load($on($from, $to)) as $o) {
+            $late = $this->view->load($on($from, $to));
+            $arrived = $this->arrived($late);
+            foreach ($late as $o) {
                 foreach ($o['boxes'] as $b) {
-                    if ($b['photos']->isEmpty()) $pending[] = ['order_id' => $o['order']->id, 'order_number' => $o['order']->order_number, 'customer' => $o['order']->user?->name,
-                        'ship_date' => $o['order']->planned_ship_date->toDateString(), 'number' => $b['number'], 'label' => $b['label'], 'ref' => $b['ref'], 'box_id' => $b['id'], 'boxes_total' => count($o['boxes']), 'unassigned' => $o['unassigned']->count()];
+                    if (! $b['done']) $pending[] = ['order_id' => $o['order']->id, 'order_number' => $o['order']->order_number, 'customer' => $o['order']->user?->name,
+                        'ship_date' => $o['order']->planned_ship_date->toDateString(), 'boxes_total' => count($o['boxes']), 'unassigned' => $o['unassigned']->count(), 'packages' => $arrived[$o['order']->id] ?? null] + $this->view->box($b);
                 }
             }
         }
 
         return response()->json(['success' => true, 'date' => $date, 'today' => $today, 'customer_visible' => (bool) config('box_photos.customer_visible'),
-            'orders' => $this->view->load($on($date, $date))->map(fn ($o) => $this->view->card($o)), 'pending' => $pending]);
+            'messages_on' => (bool) config('box_photos.messages_on'), 'orders' => $this->cards($this->view->load($on($date, $date))), 'pending' => $pending]);
+    }
+
+    private function arrived(\Illuminate\Support\Collection $loaded): array
+    {
+        try {
+            return $this->photos->checksReady() ? app(BoxPackages::class)->counts($loaded->pluck('order')) : [];
+        } catch (\Throwable $e) {
+            Log::error('box photos: the packages that arrived could not be counted', ['error' => $e->getMessage()]);
+
+            return []; // a help, never a reason to be without the list
+        }
+    }
+
+    private function cards(\Illuminate\Support\Collection $loaded): \Illuminate\Support\Collection
+    {
+        $arrived = $this->arrived($loaded);
+
+        return $loaded->map(fn ($o) => $this->view->card($o) + ['packages' => $arrived[$o['order']->id] ?? null]);
     }
 
     /**
@@ -87,19 +111,20 @@ class AdminBoxPhotoController extends Controller
         $gone = OrderBoxPhoto::withTrashed()->whereNotIn('order_id', Order::select('id'))->where(fn ($q) => $q->where('order_number', 'like', "%{$text}%")->orWhereIn('customer_id', $people)->orWhereIn('order_id', $merged)
             ->orWhere(function ($q) use ($words) { foreach ($words as $w) $q->where('customer_name', 'like', "%{$w}%"); }))->distinct()->orderByDesc('order_id')->limit(11)->pluck('order_id');
 
-        return response()->json(['success' => true, 'more' => $orders->count() > 10 || $gone->count() > 10, 'orders' => $this->view->load($orders->take(10))->map(fn ($o) => $this->view->card($o))
+        return response()->json(['success' => true, 'more' => $orders->count() > 10 || $gone->count() > 10, 'orders' => $this->cards($this->view->load($orders->take(10)))
             ->concat($gone->take(10)->map(fn ($id) => $this->view->goneCard($this->view->gone($id))))->values()]);
     }
 
     /**
-     * An order's box photos: {order, boxes: [{number, label, told_at, hold, photos}], unassigned, deleted (how many), holds}. Query: with_deleted=1
+     * An order's box photos: {order, boxes: [{number, label, told_at, hold, done, confirmed_at, confirmed_by, changes, photos}], packages, unassigned, deleted (how many), holds}. Query: with_deleted=1
      * adds deleted_photos. Works for a deleted order that has photos (order.order_deleted: true).
      */
     public function show(Request $request, string $order)
     {
         $found = $this->photos->find($order);
         if ($found) {
-            $detail = $this->view->detail($this->view->load(Order::whereKey($found->id)->get())[0], $request->boolean('with_deleted'));
+            $loaded = $this->view->load(Order::whereKey($found->id)->get());
+            $detail = $this->view->detail($loaded[0], $request->boolean('with_deleted')) + ['packages' => $this->arrived($loaded)[$found->id] ?? null];
         } else {
             $gone = ($id = $this->photos->goneId($order)) ? $this->view->gone($id) : null;
             if (! $gone) $this->refuse(404, 'order_not_found', 'No encontré esa orden.');
@@ -119,14 +144,15 @@ class AdminBoxPhotoController extends Controller
      * always when {order} is one that was merged into another: its box 1 is not this one's). duplicate_of: the order already has the same picture. preview: the phone's own JPEG of a HEIC. for_hold=1: keep it from
      * the customer until its hold arrives. replaces: "volver a tomar", the id (or the client_id) of the photo this one is taken instead of: it goes in
      * the box that one is in now, whatever box_number says, and that one leaves the screen for the record in the same moment (restore undoes both);
-     * photo.retake says whether it was replaced or why not. Also taken_at, note, source (app | pal | admin), uploaded_by_name.
+     * photo.retake says whether it was replaced or why not. kind: table (what goes in the box, laid out) | packed (the box, full); a photo taken again
+     * keeps the kind of the old one. Also taken_at, note, source (app | pal | admin), uploaded_by_name.
      */
     public function store(Request $request, string $order)
     {
         $data = $request->validate([
             'client_id' => 'required|string|max:100', 'box_number' => 'nullable|integer|min:1', 'box_label' => 'nullable|string|max:255', 'box_ref' => 'nullable|string|max:100', 'taken_at' => 'nullable|date', 'note' => 'nullable|string|max:500',
-            'source' => 'nullable|in:app,pal,admin', 'uploaded_by_name' => 'nullable|string|max:255', 'for_hold' => 'nullable|boolean', 'replaces' => 'nullable|regex:/^[\w-]{1,100}$/',
-        ], ['client_id.*' => 'Falta el identificador de la foto (client_id): evita que se guarde dos veces.', 'taken_at.*' => 'No entendí la fecha de la foto (taken_at).', 'replaces.*' => 'No encontré la foto que se quiere cambiar.', 'note.max' => 'La nota puede tener hasta 500 letras.']);
+            'source' => 'nullable|in:app,pal,admin', 'uploaded_by_name' => 'nullable|string|max:255', 'for_hold' => 'nullable|boolean', 'kind' => 'nullable|in:' . implode(',', OrderBoxPhoto::KINDS), 'replaces' => 'nullable|regex:/^[\w-]{1,100}$/',
+        ], ['client_id.*' => 'Falta el identificador de la foto (client_id): evita que se guarde dos veces.', 'taken_at.*' => 'No entendí la fecha de la foto (taken_at).', 'kind.*' => 'Di qué muestra la foto (kind): table (todo sobre la mesa) o packed (la caja ya empacada).', 'replaces.*' => 'No encontré la foto que se quiere cambiar.', 'note.max' => 'La nota puede tener hasta 500 letras.']);
         if ($same = $this->sameClientId($data['client_id'], $request, true)) {
             return $same;
         }
@@ -158,7 +184,7 @@ class AdminBoxPhotoController extends Controller
                 $twin = OrderBoxPhoto::where('order_id', $o->id)->where('sha256', $sha)->when($old && ! $this->photos->stays($old), fn ($q) => $q->whereKeyNot($old->id))->orderBy('id')->first(); // kept anyway: evidence is never dropped
                 $photo = new OrderBoxPhoto($paths + [
                     'box_number' => $box['number'] ?? null, 'box_label' => $box['label'] ?? $lost['label'] ?? null, 'box' => BoxPhotos::snapshot($box, count($boxes)), 'was_box' => $lost, 'needs_check' => $check,
-                    'mime' => $mime, 'size' => $file->getSize(), 'width' => $copies['width'], 'height' => $copies['height'], 'sha256' => $sha,
+                    'kind' => $old->kind ?? $data['kind'] ?? 'photo', 'mime' => $mime, 'size' => $file->getSize(), 'width' => $copies['width'], 'height' => $copies['height'], 'sha256' => $sha,
                     'client_id' => $data['client_id'], 'taken_at' => $taken, 'note' => $data['note'] ?? null, 'source' => $data['source'] ?? 'app',
                     'uploaded_by' => $request->user()->id, 'uploaded_by_name' => $data['uploaded_by_name'] ?? null, 'uploaded_by_account' => $request->user()->name,
                 ] + ($request->boolean('for_hold') ? ['hidden_at' => now(), 'hidden_why' => 'hold'] : []));
@@ -167,6 +193,7 @@ class AdminBoxPhotoController extends Controller
                 }
                 $photo->ofOrder($o);
                 empty($data['replaces']) ? $photo->save() : $this->photos->retake($old, $photo);
+                $this->photos->noted($photo, $o->id, $photo->box_number, $photo->retake()['done'] ?? false ? 'retaken' : 'added');
                 $this->photos->touch($o->id);
 
                 return $photo;
@@ -193,18 +220,19 @@ class AdminBoxPhotoController extends Controller
 
     /**
      * Change a photo: move it (order_id and/or box_number; box_number null = without a box), write its note, hide it from the customer or show it
-     * again (hidden), or make it the box's main photo (main: the one the customer's message carries). Send only what changes. by_name: who, when the
+     * again (hidden), say what it shows (kind: table | packed), or make it the box's main photo (main: the one the customer's message carries). Send only what changes. by_name: who, when the
      * key is shared.
      */
     public function update(Request $request, int $photo)
     {
-        $data = $request->validate(['order_id' => 'nullable|integer', 'box_number' => 'nullable|integer|min:1', 'note' => 'nullable|string|max:500', 'hidden' => 'sometimes|boolean', 'main' => 'sometimes|boolean', 'by_name' => 'nullable|string|max:255'],
+        $data = $request->validate(['order_id' => 'nullable|integer', 'box_number' => 'nullable|integer|min:1', 'note' => 'nullable|string|max:500', 'hidden' => 'sometimes|boolean', 'main' => 'sometimes|boolean', 'kind' => 'sometimes|in:' . implode(',', OrderBoxPhoto::KINDS), 'by_name' => 'nullable|string|max:255'],
             ['box_number.*' => 'El número de caja es 1, 2, 3…', 'note.max' => 'La nota puede tener hasta 500 letras.']);
 
         $saved = $this->change($photo, function (OrderBoxPhoto $p) use ($request, $data) {
             $by = $this->by($request);
             if ($p->trashed()) $this->refuse(409, 'photo_deleted', 'Esa foto está borrada. Restáurala primero.');
             $touched = [];
+            $was = [$p->order_id, $p->box_number];
             if (! empty($data['order_id']) || array_key_exists('box_number', $data)) {
                 $to = $this->photos->find($data['order_id'] ?? $p->order_id, lock: true) ?? $this->refuse(404, 'order_not_found', 'No encontré esa orden.');
                 $boxes = $this->photos->boxesLocked($to);
@@ -224,6 +252,10 @@ class AdminBoxPhotoController extends Controller
                 $p->log($data['hidden'] ? 'hidden' : 'shown', $by)->fill(['hidden_at' => $data['hidden'] ? now() : null, 'hidden_why' => $data['hidden'] ? 'staff' : null]);
                 $touched[] = $p->order_id;
             }
+            if (isset($data['kind']) && $data['kind'] !== $p->kind) {
+                $p->log('kind', $by + ['was' => $p->kind])->kind = $data['kind'];
+                $touched[] = $p->order_id;
+            }
             if (isset($data['main'])) {
                 if ($data['main'] && $p->box_number === null) $this->refuse(422, 'no_box', 'Primero di en qué caja va esa foto.');
                 if ($data['main'] && ! $this->view->canSee($p)) $this->refuse(422, 'hidden', 'El cliente no ve esa foto: no puede ser la principal.');
@@ -235,6 +267,10 @@ class AdminBoxPhotoController extends Controller
                 if ((bool) $data['main'] !== $p->is_main) $p->log($data['main'] ? 'main' : 'main_off', $by)->is_main = (bool) $data['main'];
             }
             $p->save();
+            if ($was !== [$p->order_id, $p->box_number]) {
+                $this->photos->noted($p, ...[...$was, 'removed', $by]);
+                $this->photos->noted($p, $p->order_id, $p->box_number, 'added', $by);
+            }
 
             return $touched;
         });
@@ -248,6 +284,7 @@ class AdminBoxPhotoController extends Controller
         $saved = $this->change($photo, function (OrderBoxPhoto $p) use ($request) {
             if ($p->trashed()) return [];
             $p->log('deleted', $this->by($request))->forceFill(['deleted_by' => $request->user()->id, 'deleted_at' => now()])->save();
+            $this->photos->noted($p, $p->order_id, $p->box_number, 'removed', $this->by($request));
 
             return [$p->order_id];
         });
@@ -267,6 +304,7 @@ class AdminBoxPhotoController extends Controller
                 $stayed = ! $this->photos->undoRetake($p, $new, $this->by($request));
             }
             $p->log('restored', $this->by($request))->forceFill(['deleted_by' => null, 'deleted_at' => null])->save();
+            $this->photos->noted($p, $p->order_id, $p->box_number, 'restored', $this->by($request));
 
             return [$p->order_id];
         });
@@ -274,7 +312,43 @@ class AdminBoxPhotoController extends Controller
         return response()->json(['success' => true, 'photo' => $this->view->photo($saved), 'message' => 'Foto restaurada: ' . $this->place($saved) . '.' . ($stayed ? ' La nueva también se queda: está en una revisión o ya se puso en otra caja.' : '')]);
     }
 
-    // ---- the order: its message and its holds -----------------------------------------------------
+    // ---- the order: what was said of its boxes, its message and its holds -------------------------
+
+    /**
+     * "Sí, es todo": a person says that the photos show everything that goes in the box. box_number (not needed when the order has one box, or none
+     * yet), box_label and box_ref as in store(), confirmed_at? (the phone's, when it had no signal), client_id? (a resend is the same one), by_name.
+     * With a key by_name is required: the assistant only passes on what a person said. Said again: the same answer.
+     */
+    public function confirm(Request $request, string $order)
+    {
+        $data = $request->validate(['box_number' => 'nullable|integer|min:1', 'box_label' => 'nullable|string|max:255', 'box_ref' => 'nullable|string|max:100', 'confirmed_at' => 'nullable|date', 'client_id' => 'nullable|string|max:100', 'by_name' => 'nullable|string|max:255'],
+            ['box_number.*' => 'El número de caja es 1, 2, 3…', 'confirmed_at.*' => 'No entendí la fecha (confirmed_at).']);
+        $key = $request->user()->currentAccessToken() instanceof \Laravel\Sanctum\PersonalAccessToken;
+        if ($key && empty($data['by_name'])) $this->refuse(422, 'by_name_missing', 'Falta quién dijo que es todo (by_name). Solo se confirma cuando una persona lo dice.');
+
+        [$check, $new] = DB::transaction(function () use ($request, $order, $data, $key) {
+            $o = $this->photos->find($order, lock: true) ?? $this->refuse(404, 'order_not_found', 'No encontré esa orden.');
+            if (! empty($data['client_id']) && $same = OrderBoxCheck::where('client_id', $data['client_id'])->first()) return [$same, false];
+            $boxes = $this->photos->boxesLocked($o);
+            [$box, $lost] = $this->boxAsSeen($o, $boxes, (int) $order, $data, $at = $this->time($data['confirmed_at'] ?? null));
+            if ($lost || (! $box && $boxes)) $this->refuse(422, 'which_box', $lost ? 'Las cajas de esa orden cambiaron. Revisa las fotos de cada una y dilo otra vez.' : 'La orden tiene ' . count($boxes) . ' cajas: di cuál (box_number).', ['boxes_total' => count($boxes)]);
+            $number = $box['number'] ?? null;
+            if (OrderBoxPhoto::where('order_id', $o->id)->where('box_number', $number)->where('kind', '!=', 'packed')->doesntExist()) $this->refuse(422, 'no_photos', 'Primero faltan las fotos de lo que va en la caja.');
+            if ($same = $this->photos->check($o->id, $number)) return [$same, false];
+            $check = new OrderBoxCheck(['box_number' => $number, 'box_label' => $box['label'] ?? null, 'client_id' => $data['client_id'] ?? null, 'confirmed_at' => $at ?? now(), 'confirmed_by' => $request->user()->id,
+                'confirmed_by_name' => $data['by_name'] ?? $request->user()->name, 'source' => $key ? 'pal' : 'app']);
+            $check->ofOrder($o)->save();
+            $this->photos->touch($o->id);
+
+            return [$check, true];
+        }, 3);
+        $o = $this->view->load(Order::whereKey($check->order_id)->get())[0] ?? null;
+        $done = $o && ($check->box_number ? ($o['boxes'][$check->box_number]['done'] ?? false) : ($o['no_box']['done'] ?? false));
+
+        return response()->json(['success' => true, 'already' => ! $new, 'order_id' => $check->order_id, 'box_number' => $check->box_number, 'confirmed_at' => $check->confirmed_at->toIso8601String(), 'confirmed_by' => $check->confirmed_by_name,
+            'done' => (bool) $done, 'order' => $o ? $this->view->card($o) : null, 'message' => ($check->box_number ? "Caja {$check->box_number}" : 'La caja') . ($done ? ' lista.' : ': falta la foto de la caja ya empacada.')], $new ? 201 : 200);
+    }
+
 
     /** "No avisar al cliente": message_blocked true keeps the order's photo message from the customer, false lets it go again. */
     public function settings(Request $request, string $order)
@@ -288,14 +362,14 @@ class AdminBoxPhotoController extends Controller
                 $settings->update($data['message_blocked'] ? ['message_blocked_at' => now(), 'message_blocked_by' => $request->user()->id, 'message_blocked_by_name' => $data['by_name'] ?? $request->user()->name]
                     : ['message_blocked_at' => null, 'message_blocked_by' => null, 'message_blocked_by_name' => null]);
                 // allowed again: its minutes start over, so nothing leaves at once (and Suite, who asks by time, sees it)
-                if (! $data['message_blocked'] && $settings->photos_changed_at) $this->photos->touch($o->id);
+                if (! $data['message_blocked'] && $settings->photos_changed_at) $this->photos->touch($o->id, again: true);
             }
 
             return $o;
         });
 
         return response()->json(['success' => true, 'order' => $this->view->line($this->view->load(Order::whereKey($o->id)->get())[0]),
-            'message' => $data['message_blocked'] ? 'No se le avisará al cliente.' : 'Se le avisará al cliente cuando todas las cajas tengan fotos.']);
+            'message' => $data['message_blocked'] ? 'No se le avisará al cliente.' : (config('box_photos.messages_on') ? 'Se le avisará al cliente cuando todas las cajas estén listas.' : 'Listo.')]);
     }
 
     /**
@@ -404,8 +478,9 @@ class AdminBoxPhotoController extends Controller
 
     /**
      * One entry per box with a photo the customer can see, of the orders whose photos last changed after `since` and up to `until` (ISO; default
-     * now). Send a box once: when order_complete, told_at and message_blocked are null and last_photo_at is 30 minutes old. message_blocked: staff |
-     * hold | cancelled | off (customers do not see the photos) | no_preview (no JPEG could be made). jpeg_url lives 48 hours.
+     * now). Send a box once: when order_complete, told_at and message_blocked are null and ready_at (when the order's last box was finished) is 30
+     * minutes old. main_photo: the packed box, unless the staff chose another. message_blocked: staff | hold | cancelled | off (messages_on is false, or
+     * customers do not see the photos) | no_preview (no JPEG could be made). jpeg_url lives 48 hours.
      */
     public function updates(Request $request)
     {
@@ -414,7 +489,7 @@ class AdminBoxPhotoController extends Controller
         $until = isset($data['until']) ? Carbon::parse($data['until'])->utc() : now()->utc();
         $orders = Order::whereIn('id', DB::table('order_box_photo_settings')->where('photos_changed_at', '>', $since->toDateTimeString())->where('photos_changed_at', '<=', $until->toDateTimeString())->select('order_id'))->orderBy('id')->get();
 
-        return response()->json(['success' => true, 'data' => ['updates' => $this->view->load($orders)->flatMap(fn ($o) => $this->view->messages($o))->values(),
+        return response()->json(['success' => true, 'data' => ['messages_on' => (bool) config('box_photos.messages_on'), 'updates' => $this->view->load($orders)->flatMap(fn ($o) => $this->view->messages($o))->values(),
             'window' => ['since' => $since->toIso8601String(), 'until' => $until->toIso8601String()]]]);
     }
 

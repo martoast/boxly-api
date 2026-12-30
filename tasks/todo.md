@@ -55,3 +55,11 @@ chat and tapping Finalizar re-adds that chat's lines at checkout (the quote adds
 - [x] Undo = POST /box-photos/{old}/restore: the old one back and the new one deleted, together
 ### Review
 - BoxPhotos::retake / undoRetake; BoxPhotoView keeps the place and lists `replaced` ("Fotos anteriores") apart from `deleted`. Tests in BoxPhotoTest.
+
+## Box photos: everything that went inside (Alex 2026-12-29)
+- [x] Photos say what they show (kind: table | packed); POST /orders/{order}/box-photos/confirm = "Sí, es todo" (table order_box_checks, follows its box)
+- [x] A box is `done` = confirmed + packed photo; the lists, pending, order_complete and the customer's message follow it; ready_at starts the 30 minutes
+- [x] packages: how many arrived for the customer since the order before (BoxPackages); null when not certain
+- [x] messages_on (default off) and boxly:box-photo-alarm (90 minutes, one mail per stop, one when it is back)
+### Review
+- `done` is worked out, not stored, so an undo puts everything back; what changed after "es todo" is in the check's history. Tests in BoxPhotoTest.
