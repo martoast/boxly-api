@@ -7,6 +7,7 @@ use App\Models\LabelScan;
 use App\Models\User;
 use App\Services\CustomerNameMatch;
 use App\Services\LabelScanMatcher;
+use App\Services\MailboxVisits;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
@@ -134,6 +135,11 @@ class AdminLabelScanController extends Controller
      * label-scans page, which does the reading; a photo showing two labels yields two rows sharing the image.
      * A tracking number the warehouse already has is not saved twice: that row is returned with duplicate=true
      * (and when every package is one, nothing is uploaded: response duplicate=true, status 200).
+     *
+     * GUIDED PICKUP: visit_id says which one it is of (then the warehouse is that one's, and a visit that cannot take it any more never refuses
+     * the label). The answer adds `visit` {id, scanned, added, target, finished} (added 0: a package he already had) and, on each row
+     * without a sure customer, `candidates`: up to 3 {id, name, city}. scan_key: the phone's own id of this upload; sent again with
+     * the same one, its rows come back as they were, not as duplicates.
      */
     public function store(Request $request)
     {
@@ -149,6 +155,8 @@ class AdminLabelScanController extends Controller
             // how long this scan took on the phone (ms, bytes): see the timing column
             'timing'                           => 'nullable|array',
             'batch'                            => 'nullable|string|max:40',
+            'visit_id'                         => 'nullable|integer',
+            'scan_key'                         => 'nullable|string|max:60',
             'packages'                         => 'required|array|min:1|max:5',
             'packages.*.tracking_number'       => 'nullable|string|max:255',
             'packages.*.carrier'               => 'nullable|string|max:40',
@@ -181,18 +189,45 @@ class AdminLabelScanController extends Controller
             ? $request->user()->warehouseLocation()
             : (in_array($request->input('location'), User::LOCATIONS, true) ? $request->input('location') : User::LOCATION_TIJUANA);
 
+        $visits = new MailboxVisits();
+        $asked = isset($validated['visit_id']);
+        $visit = $visits->accepting($validated['visit_id'] ?? null, $request->user());
+        // the PO box is San Diego's: an admin's scan of a visit is never saved as Tijuana for not saying where
+        if ($visit) $location = $visit->location;
+        elseif ($asked && ! $request->user()->isWarehouseEmployee() && ! $request->input('location')) $location = User::LOCATION_SAN_DIEGO;
+        $scanKey = isset($validated['scan_key']) && MailboxVisits::ready() ? $validated['scan_key'] : null;
+        $likely = []; // who else each label could be, from its match
+        $respond = function (array $rows, array $more, int $status) use ($visit, $visits, $asked, &$likely) {
+            if ($visit) $more['visit'] = $visits->scannedNow($visit, array_map(fn ($r) => $r->id, array_filter($rows, fn ($r) => $r->visit_id === $visit->id && ! $r->duplicate)));
+            elseif ($asked) $more['visit'] = null;
+            if ($asked) {
+                foreach ($rows as $r) {
+                    if (! $r->duplicate && ! $r->user_id && in_array($r->match_status, ['none', 'ambiguous', 'likely'], true)) $r->setAttribute('candidates', MailboxVisits::likely($r->recipient_name, [$r->suggested_user_id, ...($likely[$r->id] ?? [])]));
+                }
+            }
+
+            return response()->json(['success' => true, 'data' => $rows] + $more, $status);
+        };
+
         // A package this warehouse already has (the same box shot twice, two phones, a page reload) is not saved
         // again: its existing row comes back marked `duplicate`. Per warehouse — the San Diego and the Tijuana scan
         // of one box are both real (2026-11-17: 119 doubles in a month, mostly two shots of one label).
         $existing = [];
         foreach ($validated['packages'] as $i => $package) {
+            // this very upload, sent again: the phone did not hear that it had arrived
+            if ($scanKey && ($row = LabelScan::with('creator:id,name')->where('scan_key', "{$scanKey}#{$i}")->first())) {
+                $existing[$i] = $row;
+                continue;
+            }
             $tracking = trim((string) ($package['tracking_number'] ?? ''));
             if ($tracking !== '' && ($row = LabelScan::with('creator:id,name')->where('location', $location)->where('tracking_number', $tracking)->orderBy('id')->first())) {
-                $existing[$i] = $row->setAttribute('duplicate', true);
+                if ($visit && $visits->adopt($visit, $row)) $row->visit_id = $visit->id; // scanned just before Start: he has it, and it counts
+                else $row->setAttribute('duplicate', true);
+                $existing[$i] = $row;
             }
         }
         if (count($existing) === count($validated['packages'])) {
-            return response()->json(['success' => true, 'data' => array_values($existing), 'duplicate' => true]);
+            return $respond(array_values($existing), array_filter($existing, fn ($r) => $r->duplicate) ? ['duplicate' => true] : [], 200);
         }
 
         [$path, $url] = [null, null];
@@ -207,8 +242,15 @@ class AdminLabelScanController extends Controller
         $timing = $this->cleanTiming($request->input('timing'));
 
         $rows = [];
-        $matcher = new LabelScanMatcher(); // the customer each label names (confident matches only)
-        $customers = null;
+        $matcher = null; // the customer each label names (confident matches only): reads every customer, so only when the phone sent no lines (0.2 s a scan)
+        // the same upload twice in the same instant: the unique scan_key lets one in, the other gets its row
+        $create = function (array $values) {
+            try {
+                return LabelScan::create($values);
+            } catch (\Illuminate\Database\UniqueConstraintViolationException $e) {
+                return LabelScan::where('scan_key', $values['scan_key'] ?? '')->first() ?? throw $e;
+            }
+        };
         foreach ($validated['packages'] as $i => $package) {
             if (isset($existing[$i])) {
                 $rows[] = $existing[$i];
@@ -228,11 +270,13 @@ class AdminLabelScanController extends Controller
                 $package['match_why'] = $match['why'];
                 if ($match['status'] === 'likely') { $package['suggested_user_id'] = $match['user_id']; $match['user_id'] = null; }
             } else {
-                $match = $matcher->match($package['recipient_name'] ?? null);
+                $match = ($matcher ??= new LabelScanMatcher())->match($package['recipient_name'] ?? null);
             }
             unset($package['name_lines'], $package['passes']);
-            $row = LabelScan::create([
+            $row = $create([
                 ...$package,
+                ...($visit ? ['visit_id' => $visit->id] : []),
+                ...($scanKey ? ['scan_key' => "{$scanKey}#{$i}"] : []),
                 'user_id'      => $match['user_id'],
                 'match_status' => $match['status'],
                 'needs_check' => (bool) ($package['needs_check'] ?? false),
@@ -243,10 +287,11 @@ class AdminLabelScanController extends Controller
                 'created_by'  => $request->user()->id,
                 'location'    => $location,
             ])->load('creator:id,name');
+            if ($asked) $likely[$row->id] = $match['candidates'] ?? [];
             $rows[] = $row;
         }
 
-        return response()->json(['success' => true, 'data' => $rows], 201);
+        return $respond($rows, [], 201);
     }
 
     /**
@@ -314,6 +359,10 @@ class AdminLabelScanController extends Controller
         if ($labelScan->needs_check && array_key_exists('needs_check', $validated) && $validated['needs_check'] === false) {
             $validated['cleared_at'] = now();
         }
+        // in a pickup he can take a tap back at once: the wrong customer must not stay remembered for that name
+        if ($labelScan->visit_id && $labelScan->match_status === 'manual' && $labelScan->user_id && array_key_exists('user_id', $validated) && (int) $validated['user_id'] !== (int) $labelScan->user_id) {
+            \App\Models\LabelNameAlias::forget($labelScan->recipient_name, (int) $labelScan->user_id);
+        }
         if ($validated) {
             $labelScan->update($validated);
         }
@@ -365,7 +414,8 @@ class AdminLabelScanController extends Controller
     /**
      * MATCH WITHOUT SAVING (2026-12-08, Alex's own iPhone test of the phone reader): POST /admin|employee/label-scans/match-text
      * {passes: [{rotation?, name?, name_lines: [{text, score, source}]}]} → what the upload WOULD decide for the phone's text:
-     * {status: matched|likely|ambiguous|none, why, line, customer: {id, name} | null, candidates: [{id, name}]}. Names only.
+     * {status: matched|likely|ambiguous|none, why, line, customer: {id, name, city} | null, candidates: [{id, name, city}]}. When it is not sure,
+     * `likely` has the up to 3 customers to offer for one tap, so nothing else has to be asked.
      */
     public function matchText(Request $request)
     {
@@ -379,12 +429,29 @@ class AdminLabelScanController extends Controller
         ]);
         [$line, $m] = CustomerNameMatch::pickFromPasses($v['passes']);
         $finder = \App\Services\CustomerFinder::shared();
-        $names = collect(array_filter(array_merge([$m['user_id']], $m['candidates'])))->mapWithKeys(fn ($id) => [$id => $finder->user((int) $id)['name'] ?? null]);
+        $names = collect(array_filter(array_merge([$m['user_id']], $m['candidates'])))->mapWithKeys(fn ($id) => [$id => $finder->user((int) $id)]);
+        $who = fn ($id) => ['id' => $id, 'name' => $names[$id]['name'] ?? null, 'city' => $names[$id]['city'] ?? null];
         return response()->json(['success' => true, 'data' => [
             'status' => $m['status'], 'why' => $m['why'], 'line' => $line,
-            'customer' => $m['user_id'] ? ['id' => $m['user_id'], 'name' => $names[$m['user_id']] ?? null] : null,
-            'candidates' => array_values(array_map(fn ($id) => ['id' => $id, 'name' => $names[$id] ?? null], array_slice($m['candidates'], 0, 8))),
+            'customer' => $m['user_id'] ? $who($m['user_id']) : null,
+            'candidates' => array_values(array_map($who, array_slice($m['candidates'], 0, 8))),
+            'likely' => $m['status'] === 'matched' ? [] : MailboxVisits::likely($line, [$m['user_id'], ...$m['candidates']]),
         ]]);
+    }
+
+    /**
+     * EVERY CUSTOMER, TO SEARCH ON THE PHONE while the box is in his hand (2026-12-29): data = [[id, name, city], ...] by name, nothing else about
+     * them. Loaded once per session and kept in memory: never stored, by the phone or anything in between. Staff only, like this whole group.
+     */
+    public function customers()
+    {
+        $rows = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->whereNotNull('name')->where('name', '!=', '')
+            ->orderBy('name')->orderBy('id')->get(['id', 'name', 'municipio', 'estado']);
+        // a pickup begins: after a new customer the matching index is built once more (2 to 3 s), now and not while he holds the first unsure label
+        \Illuminate\Support\defer(fn () => rescue(fn () => \App\Services\CustomerFinder::shared()));
+
+        return response()->json(['success' => true, 'data' => $rows->map(fn ($u) => [(int) $u->id, trim($u->name), $u->municipio ?: $u->estado])],
+            200, ['Cache-Control' => 'no-store, private'], JSON_UNESCAPED_UNICODE);
     }
 
     /**

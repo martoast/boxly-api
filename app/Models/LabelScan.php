@@ -12,6 +12,8 @@ class LabelScan extends Model
     const DISMISSED = ['not_customer' => 'not_customer', 'return' => 'return', 'staff' => 'staff_ok'];
 
     protected $fillable = [
+        'visit_id', // the PO box pickup it was scanned in (App\Services\MailboxVisits)
+        'scan_key',
         'location',
         'batch',
         'tracking_number',

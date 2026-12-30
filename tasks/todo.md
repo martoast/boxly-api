@@ -63,3 +63,22 @@ chat and tapping Finalizar re-adds that chat's lines at checkout (the quote adds
 - [x] messages_on (default off) and boxly:box-photo-alarm (90 minutes, one mail per stop, one when it is back)
 ### Review
 - `done` is worked out, not stored, so an undo puts everything back; what changed after "es todo" is in the check's history. Tests in BoxPhotoTest.
+# Guided PO box pickup, API part (2026-12-29) — branch pickup-rails
+- [x] mailbox_visits + label_scans.visit_id / scan_key (migration 2026_12_29_020000)
+- [x] /admin|employee/mailbox-check/visits: current, start (join / alone), step, finish; closes itself after 12 h
+- [x] Labels carry their visit; the same upload sent again is one package; the likely customers come with the match and the saved label
+- [x] GET label-scans/customers: [[id, name, city]] for searching on the phone
+- [x] Reconciler and alerts use visits when there are any
+- [x] Setting MAILBOX_RAILS: empty = off (default), admins, on
+
+## Review
+- App\Services\MailboxVisits only records the steps; whether a pickup adds up is still MailboxReconciler's. Nothing changes without visits.
+- Tests: tests/Feature/MailboxVisitsTest.php (SQLite and MySQL 8), 3 more in tests/Unit/MailboxReconcilerTest.php.
+
+### After the two reviews (2026-12-29)
+- [x] Labels scanned with the everyday scanner while a pickup is open are taken in when it ends (and shown live to the admin): no false "Faltan N"
+- [x] The counter gave him none of what was announced: result left, one mail
+- [x] Two people and some left: half an hour before the mail, the other phone may still hold labels
+- [x] recount=1 (he corrects the number), cancel=1 (started by mistake); a customer taken back is not remembered for that name
+- [x] Merged with main of 2026-12-29 (clean start, reader route, reader alarm, box photos): a pickup before the clean start tells nobody; the customer index is built when a pickup begins, not on the first unsure label (2.8 s → 0.35 s)
+- Open, for Alex: "9 of 12, they don't have them" mails only when the notices carry numbers (a pickup that is amber never mails).

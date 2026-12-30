@@ -31,7 +31,7 @@ class CustomerFinder
     const STOP = ['boxly', 'fgm', 'fmg', 'de', 'del', 'la', 'las', 'los', 'y', 'da', 'do', 'dos', 'the', 'ta', 'to', 'attn', 'ship'];
     const CONF = ['hn', 'mn', 'o0', 'l1', 'il', 'i1', 's5', 'b8', 'uv', 'ce', 'oq', 'gq', 'co', 'ao', 'ae', 'nr', 'ft', 'ij', 'kx', 'do', 'vy', 'bp'];
 
-    private array $users = [];   // id => ['id', 'name', 'phone10', 'orders', 'address', 'toks']
+    private array $users = [];   // id => ['id', 'name', 'phone10', 'city', 'orders', 'address', 'toks']
     private array $tri = [];     // trigram => [id => true]
     private array $df = [];
     private int $n = 0;
@@ -46,7 +46,7 @@ class CustomerFinder
             if (! $t) continue;
             $this->users[$u->id] = ['id' => (int) $u->id, 'name' => $u->name, 'toks' => $t,
                 'phone10' => substr(preg_replace('/\D+/', '', (string) $u->phone), -10),
-                'orders' => (int) ($u->orders_count ?? 0), 'address' => (bool) (($u->street ?? null) && ($u->postal_code ?? null))];
+                'city' => ($u->municipio ?? null) ?: ($u->estado ?? null), 'orders' => (int) ($u->orders_count ?? 0), 'address' => (bool) (($u->street ?? null) && ($u->postal_code ?? null))];
             foreach (array_unique($t) as $w) $this->df[$w] = ($this->df[$w] ?? 0) + 1;
             foreach (self::units($t) as $w) foreach (self::grams($w) as $g) $this->tri[$g][$u->id] = true;
         }
@@ -71,7 +71,7 @@ class CustomerFinder
         } catch (\Throwable $e) { // no orders table (some tests)
             $v = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->selectRaw($sql)->first();
         }
-        $key = 'customer-finder:v3:' . md5(($v->c ?? 0) . '|' . ($v->u ?? '') . '|' . ($v->s ?? 0) . '|' . ($v->l ?? 0) . '|' . ($v->o ?? 0));
+        $key = 'customer-finder:v4:' . md5(($v->c ?? 0) . '|' . ($v->u ?? '') . '|' . ($v->s ?? 0) . '|' . ($v->l ?? 0) . '|' . ($v->o ?? 0));
         // held by THIS app instance (one per request / job / test) — a process-wide static outlived its data in a long-running worker
         if (app()->bound($key)) return app($key);
         $build = function () {

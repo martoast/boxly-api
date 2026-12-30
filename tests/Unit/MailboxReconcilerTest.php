@@ -726,4 +726,53 @@ class MailboxReconcilerTest extends TestCase
         $c = $this->withTijuana($scans, $notices, [$this->receipt('2027-03-10 18:05', 5)], $t, [$this->settle($notices[3], 'other')])[0];
         $this->assertSame([1, 0, 1], [$c['counts']['in_tijuana'], $c['counts']['resolved'], $c['counts']['charged_gap']], 'where it is beats what somebody guessed');
     }
+
+    // ---- guided pickups ----------------------------------------------------------------------
+
+    private function visit(string $at, ?string $finished, ?int $counted, ?int $left = null, ?int $pickup = null): array
+    {
+        return ['id' => ++$this->id, 'at' => $this->at($at), 'finished' => $finished ? $this->at($finished) : null, 'counted' => $counted, 'left_count' => $left, 'pickup_id' => $pickup];
+    }
+
+    private function guided(array $scans, array $pickups, array $visits, string $now, array $notices = []): array
+    {
+        return MailboxReconciler::reconcile($scans, $notices, $pickups, [], $this->at($now), $this->at('2026-01-01 00:00'), visits: $visits)['chapters'];
+    }
+
+    public function test_a_guided_pickup_is_one_session_whatever_the_pause(): void
+    {
+        $v = $this->visit('2027-03-02 10:00', '2027-03-02 16:00', 3, 0);
+        $w = ['visit_id' => $v['id']];
+        $scans = [$this->scan('2027-03-02 10:10', $this->ups(1), $w), $this->scan('2027-03-02 13:30', $this->ups(2)), $this->scan('2027-03-02 15:50', $this->ups(3), $w),
+            $this->scan('2027-03-02 19:30', $this->ups(4))]; // over 3 h after it: another one
+        $c = $this->guided($scans, [], [$v], '2027-03-02 23:00');
+        $this->assertSame([3, 1], array_map(fn ($x) => $x['counts']['scanned'], $c));
+        $this->assertSame([2, 0], [$c[0]['visits'][0]['scanned'], count($c[1]['visits'])]);
+        foreach ($scans as &$s) unset($s['visit_id']);
+        $this->assertSame([1, 2, 1], array_map(fn ($x) => $x['counts']['scanned'], $this->guided($scans, [], [], '2027-03-02 23:00')), 'without the visit');
+    }
+
+    public function test_its_receipt_joins_its_scans(): void
+    {
+        $p = $this->pickup('2027-03-02 14:30', 2); // over 3 h after the first label
+        $v = $this->visit('2027-03-02 10:00', '2027-03-02 15:10', 2, 0, $p['id']);
+        $w = ['visit_id' => $v['id']];
+        $c = $this->guided([$this->scan('2027-03-02 10:10', null, $w), $this->scan('2027-03-02 15:00', null, $w)], [$p], [$v], '2027-03-02 15:11');
+        $this->assertCount(1, $c);
+        $this->assertSame([2, 2, 'closed'], [$c[0]['counts']['charged'], $c[0]['counts']['scanned'], $c[0]['state']]);
+    }
+
+    public function test_when_a_guided_pickup_is_over(): void
+    {
+        $state = function (?string $finished, int $left, string $now) {
+            $v = $this->visit('2027-03-02 10:00', $finished, 3, $finished ? $left : null);
+
+            return $this->guided([$this->scan('2027-03-02 10:10', null, ['visit_id' => $v['id']]), $this->scan('2027-03-02 10:11', null, ['visit_id' => $v['id']])], [], [$v], $now)[0]['state'];
+        };
+        $this->assertSame('to_scan', $state(null, 0, '2027-03-02 21:59'));
+        $this->assertSame('closed', $state(null, 0, '2027-03-02 22:00'), '12 hours');
+        $this->assertSame('closed', $state('2027-03-02 10:12', 1, '2027-03-02 10:12'));
+        $this->assertSame('to_scan', $state('2027-03-02 10:12', 0, '2027-03-02 10:41'), 'one label is still on the phone');
+        $this->assertSame('closed', $state('2027-03-02 10:12', 0, '2027-03-02 10:42'));
+    }
 }

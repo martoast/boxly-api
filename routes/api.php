@@ -638,6 +638,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::prefix('label-scans')->group(function () {
             Route::get('/', [AdminLabelScanController::class, 'index']);
             Route::get('/stats', [AdminLabelScanController::class, 'stats']);
+            Route::get('/customers', [AdminLabelScanController::class, 'customers']); // name, city, id: searched on the phone
             Route::post('/rematch', [AdminLabelScanController::class, 'rematch']);
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::post('/photo', [AdminLabelScanController::class, 'photo']); // the photo after the reading (weak signal)
@@ -659,6 +660,10 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::post('/resolutions', [AdminMailboxCheckController::class, 'storeResolution']);
             Route::delete('/resolutions/{resolution}', [AdminMailboxCheckController::class, 'destroyResolution']);
             Route::post('/import', [AdminMailboxCheckController::class, 'import']);
+            Route::get('/visits/current', [AdminMailboxCheckController::class, 'visit']); // the guided pickup
+            Route::post('/visits', [AdminMailboxCheckController::class, 'startVisit']);
+            Route::patch('/visits/{visit}', [AdminMailboxCheckController::class, 'stepVisit']);
+            Route::post('/visits/{visit}/finish', [AdminMailboxCheckController::class, 'finishVisit']);
             Route::get('/{key}', [AdminMailboxCheckController::class, 'show'])->where('key', 'open|[sp][0-9]+');
         });
 
@@ -751,6 +756,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::prefix('label-scans')->group(function () {
             Route::get('/', [AdminLabelScanController::class, 'index']);
             Route::get('/stats', [AdminLabelScanController::class, 'stats']);
+            Route::get('/customers', [AdminLabelScanController::class, 'customers']); // name, city, id: searched on the phone
             Route::post('/', [AdminLabelScanController::class, 'store']);
             Route::post('/photo', [AdminLabelScanController::class, 'photo']); // the photo after the reading (weak signal)
             Route::put('/{labelScan}', [AdminLabelScanController::class, 'update']);
@@ -769,6 +775,10 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             Route::delete('/pickups/{pickup}', [AdminMailboxCheckController::class, 'destroyPickup']);
             Route::post('/resolutions', [AdminMailboxCheckController::class, 'storeResolution']);
             Route::delete('/resolutions/{resolution}', [AdminMailboxCheckController::class, 'destroyResolution']);
+            Route::get('/visits/current', [AdminMailboxCheckController::class, 'visit']); // the guided pickup
+            Route::post('/visits', [AdminMailboxCheckController::class, 'startVisit']);
+            Route::patch('/visits/{visit}', [AdminMailboxCheckController::class, 'stepVisit']);
+            Route::post('/visits/{visit}/finish', [AdminMailboxCheckController::class, 'finishVisit']);
             Route::get('/{key}', [AdminMailboxCheckController::class, 'show'])->where('key', 'open|[sp][0-9]+');
         });
 

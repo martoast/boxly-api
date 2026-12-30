@@ -44,10 +44,12 @@ class MailboxReconciler
      * @param int|null $firstNotice when the first notice of all arrived (default: the first one given)
      * @param array $tijuana     [{id, at, tracking_number, other_tracking[], barcodes[], image_url}] what Tijuana scanned: only to know that a missing one arrived
      * @param int|null $firstReceipt the first emailed receipt (default: the first one given): from there on a pickup without one is not right
+     * @param array $visits      [{id, at, finished, counted, left_count, pickup_id, ...}] guided pickups (App\Services\MailboxVisits); a scan's visit_id says its own.
+     *        Without any, nothing changes
      * @param bool $nearMisses also offer pairs that differ in exactly one character (config mailbox.near_matches)
      * @return array{chapters: array, open: array} chapters oldest first; each is a Chapter of the API plus 'rows', 'cutoff' and 'scan_ids'
      */
-    public static function reconcile(array $scans, array $notices, array $pickups, array $resolutions, int $now, ?int $firstNotice = null, bool $nearMisses = false, ?int $firstReceipt = null, array $tijuana = []): array
+    public static function reconcile(array $scans, array $notices, array $pickups, array $resolutions, int $now, ?int $firstNotice = null, bool $nearMisses = false, ?int $firstReceipt = null, array $tijuana = [], array $visits = []): array
     {
         $byTime = fn ($a, $b) => [$a['at'], $a['id']] <=> [$b['at'], $b['id']];
         usort($scans, $byTime);
@@ -68,8 +70,9 @@ class MailboxReconciler
         unset($p);
 
         self::readKeys($scans);
-        [$chapters, $chapterOfScan] = self::chapters($scans, $pickups);
+        [$chapters, $chapterOfScan] = self::chapters($scans, $pickups, $visits);
         $copies = self::copies($scans, $chapters, $resolved);
+        $visitsOf = self::visitsOf($visits, $scans, $copies, $chapters, $chapterOfScan, $now);
         [$pairs, $duplicates] = self::match($scans, $notices, $copies, $resolved, $nearMisses);
         $crossed = self::inTijuana($tijuana, $notices, $pairs, $duplicates);
         $noticeOf = [];
@@ -93,7 +96,11 @@ class MailboxReconciler
             $ch = $chapters[$c];
             $isOpen = $c === $open;
             $toScan = ! $isOpen && ! $ch['scans'];
-            $scanning = ! $isOpen && ! $toScan && $now - $scans[end($ch['scans'])]['at'] < self::SCANNING;
+            // a guided pickup says when it is over: until then it is not, and after it there is no half hour to wait
+            $going = (bool) array_filter($visitsOf[$c] ?? [], fn ($v) => ! $v['over']);
+            $last = $toScan || $isOpen ? null : $scans[end($ch['scans'])];
+            $ended = $last && in_array($last['visit_id'] ?? 0, array_column($visitsOf[$c] ?? [], 'id'), true) && ! $going;
+            $scanning = $last && ($going || ($now - $last['at'] < self::SCANNING && ! $ended));
             $pending = $isOpen || $scanning || ($toScan && $now - $ch['cutoff'] < self::TO_SCAN);
             // its notices were not (all) captured: they began after it closed, or in the middle of its days
             $noData = ! $isOpen && ($firstNotice === null || $ch['cutoff'] < $firstNotice || ($c > 0 && $chapters[$c - 1]['cutoff'] < $firstNotice));
@@ -173,6 +180,7 @@ class MailboxReconciler
                     'charged_amount_cents' => $p['charged_amount_cents'], 'charged_derived' => $p['charged_derived'], 'gap_settled' => $p['gap_settled'] ?? null,
                     'gap_note' => $p['gap_note'] ?? null, 'note' => $p['note'], 'source' => $p['source']],
                     $ch['pickups'], self::perPickup($ch['pickups'], $rows, $own[$c], $notices, $duplicates, $pairs, $totalsOnly)),
+                'visits'        => array_map(fn ($v) => array_diff_key($v, ['at' => 1, 'finished' => 1]), $visitsOf[$c] ?? []),
                 'counts'        => $counts,
                 'rows'          => $rows,
                 'cutoff'        => $ch['cutoff'],
@@ -429,14 +437,25 @@ class MailboxReconciler
     }
 
     /** @return array{0: array, 1: array<int, int>} chapters by cutoff (scans as indexes), and each scan's chapter index */
-    private static function chapters(array $scans, array $pickups): array
+    private static function chapters(array $scans, array $pickups, array $visits = []): array
     {
         $chapters = [];
+        $until = []; // a guided pickup is one session however long the pause in it: when its last label was scanned
+        foreach ($scans as $scan) {
+            if ($scan['visit_id'] ?? null) $until[$scan['visit_id']] = $scan['at'];
+        }
+        $visitOfPickup = array_column(array_filter($visits, fn ($v) => $v['pickup_id']), 'id', 'pickup_id');
+        $sessionOfVisit = [];
+        $going = 0;
         foreach ($scans as $s => $scan) {
-            if (! $s || $scan['at'] - $scans[$s - 1]['at'] > self::SESSION_GAP) {
+            if (! $s || ($scan['at'] - $scans[$s - 1]['at'] > self::SESSION_GAP && $scan['at'] > $going)) {
                 $chapters[] = ['key' => "s{$scan['id']}", 'cutoff' => $scan['at'], 'start' => $scan['at'], 'scans' => [], 'pickups' => []];
             }
             $chapters[count($chapters) - 1]['scans'][] = $s;
+            if ($v = $scan['visit_id'] ?? null) {
+                $going = max($going, $until[$v]);
+                $sessionOfVisit[$v] = count($chapters) - 1;
+            }
         }
         $sessions = count($chapters);
         $chapterOfPickup = [];
@@ -448,7 +467,8 @@ class MailboxReconciler
                 if ($late >= 0 && $late <= self::PICKUP_AFTER) $after ??= $i;
                 if ($late < 0 && $late >= -self::PICKUP_BEFORE) $before = $i;
             }
-            $i = $before !== null && ($after === null || ! $chapters[$before]['pickups']) ? $before : $after;
+            $i = $sessionOfVisit[$visitOfPickup[$p['id']] ?? 0] // paid during a guided pickup: its scans are known
+                ?? ($before !== null && ($after === null || ! $chapters[$before]['pickups']) ? $before : $after);
             if ($i === null) {
                 $i = count($chapters);
                 $chapters[] = ['key' => "p{$p['id']}", 'scans' => [], 'pickups' => []];
@@ -485,6 +505,39 @@ class MailboxReconciler
         }
 
         return [$chapters, $of];
+    }
+
+    /** The guided pickups of each chapter: where their scans are; without any, where their receipt is. Adds 'scanned' and 'over'. */
+    private static function visitsOf(array $visits, array $scans, array $copies, array $chapters, array $chapterOfScan, int $now): array
+    {
+        if (! $visits) return [];
+        $where = $packages = $byPickup = $of = [];
+        foreach ($scans as $s => $scan) {
+            if (! ($v = $scan['visit_id'] ?? null)) continue;
+            $where[$v] ??= $chapterOfScan[$s];
+            $packages[$v] = ($packages[$v] ?? 0) + (isset($copies[$s]) ? 0 : 1);
+        }
+        foreach ($chapters as $c => $chapter) {
+            foreach ($chapter['pickups'] as $p) $byPickup[$p['id']] = $c;
+        }
+        foreach ($visits as $v) {
+            $c = $where[$v['id']] ?? $byPickup[$v['pickup_id'] ?? 0] ?? null;
+            if ($c === null) continue;
+            $n = $packages[$v['id']] ?? 0;
+            $finished = $v['finished'] ?? ($now - $v['at'] >= MailboxVisits::OPEN_FOR ? $v['at'] + MailboxVisits::OPEN_FOR : null);
+            $of[$c][] = $v + ['scanned' => $n, 'over' => MailboxVisits::over($finished, $v['counted'], $v['left_count'], $n, $now, $v['shared'] ?? false)];
+        }
+
+        return $of;
+    }
+
+    /** How many packages these scans are: a second photo of one is not one more. Same shape as reconcile()'s scans. */
+    public static function packages(array $scans): int
+    {
+        self::readKeys($scans);
+        $resolved = ['n' => [], 'c' => []];
+
+        return count($scans) - count(self::copies($scans, [['scans' => array_keys($scans)]], $resolved));
     }
 
     /** A person said "it is the same package" of this pair: "found", said when both were already here (not of a lone row, before). */
@@ -657,6 +710,24 @@ class MailboxReconciler
         return $this->flagged($this->between($now - self::FLAG_DAYS * self::DAY, $now));
     }
 
+    /**
+     * AT THE COUNTER: how many packages to ask for. some (count) | none | stopped: no notice for 3 PO box working days, or a pickup was paid
+     * and none of it announced; then there is no number to give, he counts them. The same rule as the overview's own line.
+     */
+    public function waiting(): array
+    {
+        $now = now()->getTimestamp();
+        $view = $this->between($now - self::FLAG_DAYS * self::DAY, $now);
+        $n = $view['open']['counts']['announced'];
+        $last = end($view['chapters']) ?: null;
+        $notice = self::ts(DB::table('mailbox_notices')->max('received_at'));
+        $missed = $n === 0 && $last && $last['level'] !== 'no_data' && $last['counts']['announced'] === 0 && $last['counts']['charged'] > 1;
+        $stopped = $notice === null || $missed || $now >= MailboxAlerts::workingDaysAfter($notice, MailboxAlerts::NOTICE_DAYS);
+
+        return ['state' => $stopped ? 'stopped' : ($n ? 'some' : 'none'), 'count' => $stopped || ! $n ? null : $n,
+            'numbers' => $stopped ? [] : array_values(array_filter(array_map(fn ($r) => $r['status'] === 'duplicate_notice' ? null : $r['tracking'], $view['open']['rows'])))];
+    }
+
     /** The chapters of the last days, oldest first, each with its rows (App\Services\MailboxAlerts). */
     public function recent(int $days): array
     {
@@ -687,13 +758,14 @@ class MailboxReconciler
     {
         [$lo, $hi] = [gmdate('Y-m-d H:i:s', $from - self::MARGIN), gmdate('Y-m-d H:i:s', $to + self::MARGIN)];
         $list = fn ($json) => is_array($v = json_decode((string) $json, true)) ? $v : [];
+        $guided = MailboxVisits::ready();
 
         $scans = DB::table('label_scans as s')->leftJoin('users as u', 'u.id', '=', 's.created_by')
             ->where('s.location', 'san_diego')->whereBetween('s.created_at', [$lo, $hi])
-            ->get(['s.id', 's.created_at', 's.tracking_number', 's.other_tracking', 's.barcodes', 's.carrier', 's.recipient_name', 's.image_url', 'u.name'])
+            ->get(['s.id', 's.created_at', 's.tracking_number', 's.other_tracking', 's.barcodes', 's.carrier', 's.recipient_name', 's.image_url', 'u.name', ...($guided ? ['s.visit_id'] : [])])
             ->map(fn ($s) => ['id' => (int) $s->id, 'at' => self::ts($s->created_at), 'tracking_number' => $s->tracking_number,
                 'other_tracking' => $list($s->other_tracking), 'barcodes' => $list($s->barcodes), 'carrier' => $s->carrier,
-                'recipient_name' => $s->recipient_name, 'image_url' => $s->image_url, 'by' => $s->name])->all();
+                'recipient_name' => $s->recipient_name, 'image_url' => $s->image_url, 'by' => $s->name, 'visit_id' => (int) ($s->visit_id ?? 0) ?: null])->all();
         $tijuana = DB::table('label_scans')->where('location', 'tijuana')->whereBetween('created_at', [$lo, $hi])
             ->get(['id', 'created_at', 'tracking_number', 'other_tracking', 'barcodes', 'image_url'])
             ->map(fn ($s) => ['id' => (int) $s->id, 'at' => self::ts($s->created_at), 'tracking_number' => $s->tracking_number,
@@ -715,8 +787,15 @@ class MailboxReconciler
             ->map(fn ($r) => ['id' => (int) $r->id, 'notice_id' => (int) $r->notice_id ?: null, 'label_scan_id' => (int) $r->label_scan_id ?: null,
                 'reason' => $r->reason, 'note' => $r->note, 'by' => $r->name, 'at' => self::ts($r->updated_at)])->all();
 
+        $int = fn ($v) => $v === null ? null : (int) $v;
+        $visits = ! $guided ? [] : DB::table('mailbox_visits as v')->leftJoin('users as u', 'u.id', '=', 'v.started_by')->whereBetween('v.started_at', [$lo, $hi])->orderBy('v.started_at')
+            ->get(['v.*', 'u.name'])->map(fn ($v) => ['id' => (int) $v->id, 'at' => self::ts($v->started_at), 'finished' => self::ts($v->finished_at), 'by' => $v->name,
+                'started_at' => self::iso(self::ts($v->started_at)), 'expected' => $int($v->expected), 'counted' => $int($v->counted), 'clerk_answer' => $v->clerk_answer,
+                'scanning_at' => self::iso(self::ts($v->scanning_at)), 'finished_at' => self::iso(self::ts($v->finished_at)), 'result' => $v->result,
+                'left_count' => $int($v->left_count), 'pickup_id' => $int($v->pickup_id), 'shared' => count($list($v->people)) > 1])->all();
+
         $view = self::reconcile($scans, $notices, $pickups, $resolutions, now()->getTimestamp(), self::ts(DB::table('mailbox_notices')->min('received_at')),
-            (bool) config('mailbox.near_matches'), self::ts(DB::table('mailbox_pickups')->where('source', 'receipt')->min('picked_up_at')), $tijuana);
+            (bool) config('mailbox.near_matches'), self::ts(DB::table('mailbox_pickups')->where('source', 'receipt')->min('picked_up_at')), $tijuana, $visits);
         // CLEAN START (Alex 2026-12-29: "start clean from today so that it's not messy for them"): pickups before it are not shown and tell nobody.
         // Nothing is deleted, and what was still waiting at the PO box is in the next pickup, whenever it was announced
         if ($start = config('mailbox.start_at')) {

@@ -157,7 +157,7 @@ class MailboxCheckTest extends LiveShoppingTestCase
             MailboxResolution::create(['notice_id' => $n->id, 'reason' => 'lost', 'created_by' => $this->admin->id]);
         }
         $this->assertSame($few, [$count('/admin/mailbox-check'), $count('/admin/mailbox-check/flags'), $count('/admin/mailbox-check/open')]);
-        $this->assertLessThanOrEqual(10, max($few));
+        $this->assertLessThanOrEqual(12, max($few)); // two of them ask whether the guided pickups' migration ran
     }
 
     // ---- who ---------------------------------------------------------------------------------

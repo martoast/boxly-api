@@ -28,4 +28,10 @@ return [
      */
     'alert_email' => env('MAILBOX_ALERT_EMAIL', 'contact@boxly.mx'),
 
+    /*
+     * rails: the guided pickup as the warehouse's start page. "on": everybody; "admins": only admins, to look at it first; empty: off,
+     * the screens stay as they are. Turned off with a pickup half done, that one can still be finished.
+     */
+    'rails' => env('MAILBOX_RAILS', ''),
+
 ];
