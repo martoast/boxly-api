@@ -161,4 +161,25 @@ class CustomerMatchTest extends LiveShoppingTestCase
         $this->assertSame(1, $loads);
         $this->actingAs($admin)->postJson('/admin/customers/match-many', ['people' => array_fill(0, 26, ['name' => 'x'])])->assertStatus(422);
     }
+
+    public function test_a_name_somebody_else_has_whole_is_a_question(): void
+    {
+        $a = User::factory()->createQuietly(['name' => 'Fernando Antonio Prueba Garcia', 'phone' => '+526643333333', 'email' => 'fap@x.com']);
+        $b = User::factory()->createQuietly(['name' => 'José Fernando García Ejemplo', 'phone' => '+526644444444', 'email' => 'jfg@x.com']);
+        $r = $this->match(['name' => 'Fernando Garcia'])->assertOk()->assertJsonPath('match', null);
+        $this->assertEqualsCanonicalizing([$a->id, $b->id], array_column($r->json('candidates'), 'id'));
+        $this->match(['name' => 'José Fernando García'])->assertJsonPath('match.id', $b->id);
+        $this->match(['name' => 'Fernando Prueba'])->assertJsonPath('match.id', $a->id);
+        $this->match(['name' => 'Fernando Garcia', 'phone' => '664 444 4444'])->assertJsonPath('match.id', $b->id);
+    }
+
+    public function test_a_phone_or_an_email_is_not_an_address(): void
+    {
+        $rule = new \App\Rules\RealAddress();
+        $bad = fn (?string $v) => \Illuminate\Support\Facades\Validator::make(['a' => $v], ['a' => ['nullable', 'string', $rule]])->fails();
+        foreach (['222 324 0918', '+52 (222) 324-0918', '72570', 'a@x.com', '12-3'] as $v) $this->assertTrue($bad($v), $v);
+        foreach (['Calle Uno 12, Centro, Puebla, 72000', 'Av. Sur 5 #3', 'MZ 4 LT 5 Col. Sur', 'Ñandú 8', null, ''] as $v) $this->assertFalse($bad($v), (string) $v);
+        $u = User::factory()->createQuietly(['name' => 'Con Direccion']);
+        $this->actingAs(User::factory()->createQuietly(['role' => 'admin']))->putJson("/admin/customers/{$u->id}", ['full_address' => '222 324 0918'])->assertStatus(422)->assertJsonValidationErrors('full_address');
+    }
 }

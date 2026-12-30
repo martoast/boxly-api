@@ -37,7 +37,7 @@ class AdminOrderManagementController extends Controller
             'delivery_address' => $requireAddress ? 'required|array' : 'nullable|array',
 
             // Option 1: Simple full_address string (admin convenience)
-            'delivery_address.full_address' => 'nullable|string|max:1000',
+            'delivery_address.full_address' => ['nullable', 'string', 'max:1000', new \App\Rules\RealAddress()],
 
             // Option 2: Individual fields (only required if full_address not provided AND address required)
             'delivery_address.street' => ($requireAddress && !$hasFullAddress) ? 'required|string|max:255' : 'nullable|string|max:255',
@@ -152,7 +152,7 @@ class AdminOrderManagementController extends Controller
 
             // Allow either full_address OR individual fields for updates
             'delivery_address' => 'nullable|array',
-            'delivery_address.full_address' => 'nullable|string|max:1000',
+            'delivery_address.full_address' => ['nullable', 'string', 'max:1000', new \App\Rules\RealAddress()],
             'delivery_address.street' => 'nullable|string|max:255',
             'delivery_address.exterior_number' => 'nullable|string|max:20',
             'delivery_address.interior_number' => 'nullable|string|max:20',

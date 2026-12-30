@@ -56,7 +56,7 @@ class OrderController extends Controller
             'delivery_address' => $isShipping ? 'required|array' : 'nullable|array',
 
             // Option 1: Simple full_address string
-            'delivery_address.full_address' => 'nullable|string|max:1000',
+            'delivery_address.full_address' => ['nullable', 'string', 'max:1000', new \App\Rules\RealAddress()],
 
             // Option 2: Individual fields (required only if neither a full_address
             // nor a Google Maps link was provided, and this is a shipping order)

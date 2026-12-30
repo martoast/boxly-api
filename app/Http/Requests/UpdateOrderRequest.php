@@ -32,7 +32,7 @@ class UpdateOrderRequest extends FormRequest
 
         return [
             'delivery_address' => 'sometimes|required|array',
-            'delivery_address.full_address' => 'nullable|string|max:1000',
+            'delivery_address.full_address' => ['nullable', 'string', 'max:1000', new \App\Rules\RealAddress()],
             'delivery_address.street' => $hasFullAddress ? 'nullable|string|max:255' : 'sometimes|required|string|max:255',
             'delivery_address.exterior_number' => $hasFullAddress ? 'nullable|string|max:20' : 'sometimes|required|string|max:20',
             'delivery_address.interior_number' => 'nullable|string|max:20',
