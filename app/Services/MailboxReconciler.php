@@ -524,7 +524,7 @@ class MailboxReconciler
             if ($c === null) continue;
             $n = $packages[$v['id']] ?? 0;
             $finished = $v['finished'] ?? ($now - $v['at'] >= MailboxVisits::OPEN_FOR ? $v['at'] + MailboxVisits::OPEN_FOR : null);
-            $of[$c][] = $v + ['scanned' => $n, 'over' => MailboxVisits::over($finished, $v['counted'], $v['left_count'], $n, $now)];
+            $of[$c][] = $v + ['scanned' => $n, 'over' => MailboxVisits::over($finished, $v['counted'], $v['left_count'], $n, $now, $v['shared'] ?? false)];
         }
 
         return $of;
@@ -791,7 +791,7 @@ class MailboxReconciler
             ->get(['v.*', 'u.name'])->map(fn ($v) => ['id' => (int) $v->id, 'at' => self::ts($v->started_at), 'finished' => self::ts($v->finished_at), 'by' => $v->name,
                 'started_at' => self::iso(self::ts($v->started_at)), 'expected' => $int($v->expected), 'counted' => $int($v->counted), 'clerk_answer' => $v->clerk_answer,
                 'scanning_at' => self::iso(self::ts($v->scanning_at)), 'finished_at' => self::iso(self::ts($v->finished_at)), 'result' => $v->result,
-                'left_count' => $int($v->left_count), 'pickup_id' => $int($v->pickup_id)])->all();
+                'left_count' => $int($v->left_count), 'pickup_id' => $int($v->pickup_id), 'shared' => count($list($v->people)) > 1])->all();
 
         $view = self::reconcile($scans, $notices, $pickups, $resolutions, now()->getTimestamp(), self::ts(DB::table('mailbox_notices')->min('received_at')),
             (bool) config('mailbox.near_matches'), self::ts(DB::table('mailbox_pickups')->where('source', 'receipt')->min('picked_up_at')), $tijuana, $visits);

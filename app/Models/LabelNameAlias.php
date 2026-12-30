@@ -21,4 +21,11 @@ class LabelNameAlias extends Model
         $row->last_seen_at = now();
         $row->save();
     }
+
+    /** That was a slip: one time less, and gone when it was the only one. */
+    public static function forget(?string $recipientName, int $userId): void
+    {
+        $row = self::where('name_key', \App\Services\CustomerNameMatch::aliasKey($recipientName))->where('user_id', $userId)->first();
+        if ($row) $row->count > 1 ? $row->decrement('count') : $row->delete();
+    }
 }

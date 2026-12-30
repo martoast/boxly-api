@@ -101,9 +101,27 @@ class MailboxVisits
         });
     }
 
+    /**
+     * Started by mistake: he goes back to the first screen. Nothing was counted for anybody and nobody is told. With labels already in it,
+     * it is a real pickup and stays open; with somebody else in it, only he leaves.
+     */
+    public function cancel(MailboxVisit $visit, User $user): MailboxVisit
+    {
+        return DB::transaction(function () use ($visit, $user) {
+            $v = MailboxVisit::lockForUpdate()->findOrFail($visit->id);
+            if ($v->finished_at || $this->rows($v)) return $v;
+            $others = array_values(array_diff($v->people, [$user->id]));
+            if ($others) $v->update(['people' => $others]);
+            else $this->close($v->fill(['counted' => null, 'clerk_answer' => null]), now());
+
+            return $v;
+        });
+    }
+
+    /** recount: he corrected the number himself (went back, or had one more), so it wins over the one saved. */
     private function answer(MailboxVisit $v, array $d): MailboxVisit
     {
-        $fixed = $v->scanning_at !== null;
+        $fixed = $v->scanning_at !== null && empty($d['recount']);
         if (isset($d['counted']) && (! $fixed || $v->counted === null)) {
             $v->counted = $d['counted'];
             // fewer than announced is a question for the clerk; as many or more needs none
@@ -118,10 +136,39 @@ class MailboxVisits
 
     private function close(MailboxVisit $v, CarbonInterface $at, int $pending = 0): MailboxVisit
     {
-        $left = $v->counted === null ? null : max(0, $v->counted - $this->scanned($v) - $pending);
-        $v->fill(['finished_at' => $at, 'left_count' => $left, 'result' => $left === 0 ? 'complete' : 'left'])->save();
+        if ($v->counted !== null) $this->loose($v, $at)->update(['visit_id' => $v->id]);
+        $n = $this->scanned($v);
+        $left = $v->counted === null ? null : max(0, $v->counted - $n - $pending);
+        // announced, and the counter gave him none: nothing is left to scan, but it is not a pickup that went well (gaveNone)
+        $none = $v->counted === 0 && $v->expected > 0 && ! $n;
+        $v->fill(['finished_at' => $at, 'left_count' => $left, 'result' => $left === 0 && ! $none ? 'complete' : 'left'])->save();
 
         return $v;
+    }
+
+    /** The PO box had announced packages, and at the counter they gave him none of them. */
+    public static function gaveNone(?int $expected, ?int $counted, ?string $answer, ?string $result): bool
+    {
+        return $counted === 0 && $expected > 0 && $answer === 'not_there' && $result === 'left';
+    }
+
+    /** Is there something to tell the team the moment it ends? With two people the other phone may still hold labels: half an hour is waited. */
+    public function tells(MailboxVisit $v): bool
+    {
+        return self::gaveNone($v->expected, $v->counted, $v->clerk_answer, $v->result) || ($v->left_count > 0 && count($v->people) < 2);
+    }
+
+    /**
+     * Labels scanned with the everyday scanner while this pickup was going on: they carry no visit, and they are its packages all the same.
+     * With another pickup open in those hours, only the ones its own people scanned.
+     */
+    private function loose(MailboxVisit $v, CarbonInterface $until)
+    {
+        $another = MailboxVisit::whereKeyNot($v->id)->where('location', $v->location)->where('started_at', '<', $until)
+            ->where(fn ($q) => $q->whereNull('finished_at')->orWhere('finished_at', '>', $v->started_at))->exists();
+
+        return LabelScan::whereNull('visit_id')->where('location', $v->location)->whereBetween('created_at', [$v->started_at, $until])
+            ->when($another, fn ($q) => $q->whereIn('created_by', $v->people));
     }
 
     /** Visits nobody finished. Also run by boxly:mailbox-alerts, every 10 minutes. */
@@ -188,20 +235,23 @@ class MailboxVisits
         return MailboxReconciler::packages(array_values($rows));
     }
 
-    private function rows(MailboxVisit $v): array
+    private function rows(MailboxVisit $v, bool $loose = false): array
     {
-        return LabelScan::where('visit_id', $v->id)->where('location', $v->location)->orderBy('id')
-            ->get(['id', 'created_at', 'tracking_number', 'other_tracking', 'barcodes', 'recipient_name', 'match_status', 'suggested_user_id', 'needs_check', 'created_by'])
+        $columns = ['id', 'created_at', 'tracking_number', 'other_tracking', 'barcodes', 'recipient_name', 'match_status', 'suggested_user_id', 'needs_check', 'created_by', 'image_url'];
+        $rows = LabelScan::where('visit_id', $v->id)->where('location', $v->location)->get($columns);
+        if ($loose && $v->counted !== null && ! $v->finished_at) $rows = $rows->concat($this->loose($v, now())->get($columns));
+
+        return $rows->sortBy('id')->values()
             ->map(fn ($s) => ['id' => $s->id, 'at' => $s->created_at->getTimestamp(), 'other_tracking' => $s->other_tracking ?? [], 'barcodes' => $s->barcodes ?? []] + $s->getAttributes())->all();
     }
 
     /**
      * It is over, and all of it is here: what he has plus what he could not find is what he counted. Labels still on the phone make that
-     * false; then the usual half hour is waited.
+     * false; then the usual half hour is waited. $shared: two people did it and some are left: the other phone may still hold them.
      */
-    public static function over(?int $finished, ?int $counted, ?int $left, int $scanned, int $now): bool
+    public static function over(?int $finished, ?int $counted, ?int $left, int $scanned, int $now, bool $shared = false): bool
     {
-        return $finished !== null && ($counted === null || $left === null || $scanned + $left >= $counted || $now - $finished >= MailboxReconciler::SCANNING);
+        return $finished !== null && ($counted === null || $left === null || ($scanned + $left >= $counted && ! ($shared && $left)) || $now - $finished >= MailboxReconciler::SCANNING);
     }
 
     // ---- its receipt --------------------------------------------------------------------------------
@@ -219,10 +269,10 @@ class MailboxVisits
 
     // ---- as the screens read it ---------------------------------------------------------------------
 
-    /** $for: with the labels this person saved and has not said whose they are, to ask again after a reload. */
+    /** $for: with the labels this person saved and has not said whose they are, to ask again after a reload. Without: for whoever looks on, who also sees what was scanned outside it. */
     public function show(MailboxVisit $v, ?User $for = null): array
     {
-        $rows = $this->rows($v);
+        $rows = $this->rows($v, ! $for);
         $n = self::packages($rows);
         $names = User::whereIn('id', [$v->started_by, ...$v->people])->pluck('name', 'id');
         $iso = fn (?CarbonInterface $t) => $t?->toIso8601ZuluString();
@@ -252,7 +302,7 @@ class MailboxVisits
             'finished_at'  => $iso($v->finished_at),
             'result'       => $v->result,
             'left_count'   => $v->left_count,
-        ] + ($for ? ['to_ask' => array_values(array_map(fn ($r) => ['id' => $r['id'], 'recipient_name' => $r['recipient_name'],
+        ] + ($for ? ['to_ask' => array_values(array_map(fn ($r) => ['id' => $r['id'], 'recipient_name' => $r['recipient_name'], 'tracking_number' => $r['tracking_number'], 'image_url' => $r['image_url'],
             'candidates' => self::likely($r['recipient_name'], [$r['suggested_user_id']])],
             array_filter($rows, fn ($r) => (int) $r['created_by'] === $for->id && ! $r['needs_check'] && in_array($r['match_status'], [null, 'none', 'ambiguous', 'likely'], true))))] : []);
     }

@@ -108,6 +108,8 @@ class MailboxAlerts
             array_push($placed, ...array_column($c['visits'], 'id'));
             // HE SAID HE CANNOT FIND THEM: told at once, without waiting for the receipt
             $left = array_filter($over, fn ($v) => $v['left_count'] > 0 && ! in_array($v['id'], $toldVisits, true) && ! in_array($v['pickup_id'], $toldPickups, true) && $news($this->ts($v['finished_at'])));
+            // nobody finished it: with as many scanned as he counted (on the everyday scanner, before or after it) they are not missing
+            if ($left && $c['counts']['scanned'] >= array_sum(array_column($over, 'counted'))) $left = array_filter($left, fn ($v) => ! $this->closedItself($v));
             if ($left) {
                 $ids = array_column($c['pickups'], 'id');
                 $events[] = ['key' => 'pickup:v' . min(array_column($left, 'id')), 'kind' => 'pickup', 'alert' => $this->pickupAlert($c, false, array_sum(array_column($left, 'left_count'))),
@@ -146,13 +148,14 @@ class MailboxAlerts
                 'alert' => $this->pickupAlert($c, $late)];
         }
 
-        // he scanned none of what he was given, and its receipt is not here yet: no pickup to show it in
-        $alone = ! MailboxVisits::ready() ? [] : DB::table('mailbox_visits as v')->leftJoin('users as u', 'u.id', '=', 'v.started_by')->where('v.left_count', '>', 0)
-            ->where('v.finished_at', '>', gmdate('Y-m-d H:i:s', max($began, $now - self::MAX_AGE)))->whereNotIn('v.id', [...$placed, ...$toldVisits])->get(['v.*', 'u.name']);
+        // he scanned none of what he was given, and its receipt is not here yet: no pickup to show it in. Or they gave him none at all
+        $alone = ! MailboxVisits::ready() ? [] : DB::table('mailbox_visits as v')->leftJoin('users as u', 'u.id', '=', 'v.started_by')->where(fn ($q) => $q->where(fn ($q) => $q->where('v.left_count', '>', 0)->whereNotIn('v.id', $placed))->orWhere(fn ($q) => $q->where('v.counted', 0)->where('v.expected', '>', 0)->where('v.clerk_answer', 'not_there')->where('v.result', 'left')))
+            ->where('v.finished_at', '>', gmdate('Y-m-d H:i:s', max($began, $now - self::MAX_AGE)))->whereNotIn('v.id', $toldVisits)->get(['v.*', 'u.name']);
         foreach ($alone as $v) {
-            if (! MailboxVisits::over($this->ts($v->finished_at), (int) $v->counted, (int) $v->left_count, 0, $now)) continue;
+            if (! MailboxVisits::over($this->ts($v->finished_at), (int) $v->counted, (int) $v->left_count, 0, $now, count(json_decode($v->people, true) ?: []) > 1)) continue;
+            $none = ! $v->left_count;
             $events[] = ['key' => "pickup:v{$v->id}", 'kind' => 'pickup', 'refs' => ['pickups' => [], 'scans' => [], 'visits' => [(int) $v->id], 'no_receipt' => false], 'alert' => [
-                'subject' => ($v->left_count == 1 ? 'Falta ' : 'Faltan ') . $this->packages((int) $v->left_count) . " de la recolección del {$this->day($v->started_at)}",
+                'subject' => $none ? 'El buzón no nos dio ' . ($v->expected == 1 ? 'el paquete avisado' : "ninguno de los {$v->expected} paquetes avisados") . " ({$this->day($v->started_at)})" : ($v->left_count == 1 ? 'Falta ' : 'Faltan ') . $this->packages((int) $v->left_count) . " de la recolección del {$this->day($v->started_at)}",
                 'counts' => ['Avisados' => $v->expected ?? '—', 'Cobrados' => '—', 'Escaneados' => 0], 'receipts' => [], 'missing' => [], 'url' => $this->url(), 'button' => 'Abrir el cuadre del buzón',
                 'lines' => $this->answers((array) $v + ['by' => $v->name, 'scanned' => 0])]];
         }
@@ -165,15 +168,21 @@ class MailboxAlerts
     {
         $who = explode(' ', trim((string) $v['by']))[0] ?: 'Quien recogió';
         $lines = [];
-        if ($v['clerk_answer'] === 'not_there' && $v['expected'] > $v['counted']) {
+        if (MailboxVisits::gaveNone($v['expected'], $v['counted'], $v['clerk_answer'], $v['result'])) {
+            $lines[] = "El buzón avisó de {$this->packages((int) $v['expected'])} y no le dieron ninguno a {$who}: en el mostrador dijeron que no los tienen.";
+        } elseif ($v['clerk_answer'] === 'not_there' && $v['expected'] > $v['counted']) {
             $lines[] = "El buzón había avisado de {$v['expected']} y le dio {$v['counted']} a {$who}: en el mostrador dijeron que no tienen los demás.";
         }
         if ($v['left_count'] > 0) {
-            $alone = $this->ts($v['finished_at']) - $this->ts($v['started_at']) >= MailboxVisits::OPEN_FOR; // nobody finished it
-            $lines[] = "{$who} contó {$this->packages((int) $v['counted'])} y escaneó {$v['scanned']}. " . ($alone ? 'No terminó la recolección: se cerró sola a las 12 horas.' : 'Dijo que no encuentra los demás.');
+            $lines[] = "{$who} contó {$this->packages((int) $v['counted'])} y escaneó {$v['scanned']}. " . ($this->closedItself($v) ? 'No terminó la recolección: se cerró sola a las 12 horas.' : 'Dijo que no encuentra los demás.');
         }
 
         return $lines;
+    }
+
+    private function closedItself(array $v): bool
+    {
+        return $this->ts($v['finished_at']) - $this->ts($v['started_at']) >= MailboxVisits::OPEN_FOR;
     }
 
     /** $left: packages he counted and says he cannot find (a guided pickup), told right after he finished. */

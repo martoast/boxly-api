@@ -338,7 +338,7 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
 
     /**
      * One step of a pickup, saved as it happens: counted (how many he has), clerk_answer (all | rest_given | not_there), scanning=1 (the
-     * camera is on). Can be repeated; once scanning, what was answered stays.
+     * camera is on). Can be repeated; once scanning, what was answered stays, unless recount=1 says he corrected it himself.
      */
     public function stepVisit(Request $request, MailboxVisit $visit, MailboxVisits $visits)
     {
@@ -349,15 +349,17 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
 
     /**
      * The pickup is over. What was counted and not scanned is `left_count` (result left | complete), and the team is told at once.
-     * pending: labels still waiting on the phone for a signal, not missing. Repeating it changes nothing.
+     * pending: labels still waiting on the phone for a signal, not missing. cancel=1: started by mistake, nothing is recorded or told.
+     * Repeating it changes nothing.
      */
     public function finishVisit(Request $request, MailboxVisit $visit, MailboxVisits $visits)
     {
         $this->mine($request, $visit);
-        $data = $request->validate(self::STEP + ['pending' => 'nullable|integer|min:0|max:5000']);
+        $data = $request->validate(self::STEP + ['pending' => 'nullable|integer|min:0|max:5000', 'cancel' => 'nullable|boolean']);
+        if (! empty($data['cancel'])) return response()->json(['visit' => $visits->show($visits->cancel($visit, $request->user()), $request->user())]);
         $wasOpen = ! $visit->finished_at;
         $visit = $visits->finish($visit, $data, (int) ($data['pending'] ?? 0));
-        if ($wasOpen && $visit->left_count > 0) {
+        if ($wasOpen && $visits->tells($visit)) {
             // after the answer: he does not wait for a mail. If it fails, the command says it within 10 minutes
             \Illuminate\Support\defer(function () {
                 try {
@@ -371,7 +373,7 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
         return response()->json(['visit' => $visits->show($visit, $request->user())]);
     }
 
-    private const STEP = ['counted' => 'nullable|integer|min:0|max:5000', 'clerk_answer' => 'nullable|in:all,rest_given,not_there', 'scanning' => 'nullable|boolean'];
+    private const STEP = ['counted' => 'nullable|integer|min:0|max:5000', 'clerk_answer' => 'nullable|in:all,rest_given,not_there', 'scanning' => 'nullable|boolean', 'recount' => 'nullable|boolean'];
 
     /** A pickup is of the people in it; an admin can close any. */
     private function mine(Request $request, MailboxVisit $visit): void

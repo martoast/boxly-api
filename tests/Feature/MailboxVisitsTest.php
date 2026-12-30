@@ -482,6 +482,171 @@ class MailboxVisitsTest extends LiveShoppingTestCase
         $this->assertSame([], $this->alerts('2027-03-04 10:00'));
     }
 
+    /** While the pickup was open its labels were scanned with the everyday scanner (they carry no visit): nothing is missing. */
+    public function test_scanned_with_the_everyday_scanner_is_not_missing(): void
+    {
+        foreach ([true, false] as $receipt) {
+            MailboxAlert::query()->delete();
+            $this->alertsBegan();
+            Carbon::setTestNow($receipt ? '2027-03-02 20:00:00' : '2027-03-09 20:00:00');
+            $this->notices(3, now()->subHours(3)->format('Y-m-d H:i'));
+            $id = $this->start()->assertCreated()->json('visit.id');
+            $this->step($id, ['counted' => 3, 'clerk_answer' => 'all', 'scanning' => true]);
+            if ($receipt) $this->receipt('2027-03-02 20:01:00', 3);
+            foreach ([1, 2, 3] as $i) {
+                Carbon::setTestNow(now()->addMinute());
+                $this->scan(null, ['tracking_number' => $this->ups($i + ($receipt ? 0 : 50))], ['location' => 'san_diego'], $i === 3 ? $this->admin : null)->assertCreated();
+            }
+            // the admin sees them as they come; the phone keeps to what it scanned
+            $this->actingAs($this->admin)->getJson('/admin/mailbox-check/visits/current')->assertJsonPath('others.0.scanned', 3);
+            $this->actingAs($this->mau)->getJson(self::URL . '/current')->assertJsonPath('visit.scanned', 0);
+            $this->assertSame([], $this->alerts(now()->addHours(12)->addMinute()->format('Y-m-d H:i:s')), $receipt ? 'with its receipt' : 'without it');
+            $v = MailboxVisit::find($id);
+            $this->assertSame(['complete', 0, 3], [$v->result, $v->left_count, LabelScan::where('visit_id', $id)->count()]);
+        }
+        // one of three really is missing: still told
+        MailboxAlert::query()->delete();
+        $this->alertsBegan();
+        Carbon::setTestNow('2027-03-16 20:00:00');
+        $this->notices(3, '2027-03-16 17:00');
+        $id = $this->start()->json('visit.id');
+        $this->step($id, ['counted' => 3, 'scanning' => true]);
+        foreach ([71, 72] as $i) $this->scan(null, ['tracking_number' => $this->ups($i)]);
+        $this->assertContains('Falta 1 paquete de la recolección del 16 mar', $this->alerts('2027-03-17 08:01:00'));
+    }
+
+    public function test_nobody_finished_it_and_all_of_it_was_scanned_before_he_started(): void
+    {
+        $this->alertsBegan();
+        foreach ([1, 2, 3] as $i) $this->scan(null, ['tracking_number' => $this->ups($i)]);
+        Carbon::setTestNow('2027-03-02 20:10:00');
+        $id = $this->ready(3);
+        $this->receipt('2027-03-02 20:10:00', 3);
+        $this->assertSame([], $this->alerts('2027-03-03 08:11:00'));
+        $this->assertSame(3, MailboxVisit::find($id)->left_count);
+        // but when he says himself that he cannot find them, he is believed
+        Carbon::setTestNow('2027-03-09 20:00:00');
+        foreach ([21, 22] as $i) $this->scan(null, ['tracking_number' => $this->ups($i)]);
+        Carbon::setTestNow('2027-03-09 20:10:00');
+        $this->notices(2, '2027-03-09 17:00');
+        $id = $this->start()->json('visit.id');
+        $this->step($id, ['counted' => 2, 'scanning' => true]);
+        $this->finish($id);
+        $this->assertSame('Faltan 2 paquetes de la recolección del 9 mar', Mail::sent(MailboxAlertMail::class)->sole()->alert['subject']);
+    }
+
+    public function test_two_pickups_at_once_take_only_their_own_peoples_labels(): void
+    {
+        $this->alertsBegan();
+        $id = $this->ready(2);
+        $other = $this->start($this->admin, ['alone' => true])->assertCreated()->json('visit.id');
+        $this->actingAs($this->admin)->patchJson("/admin/mailbox-check/visits/{$other}", ['counted' => 1, 'clerk_answer' => 'not_there', 'scanning' => true])->assertOk();
+        Carbon::setTestNow('2027-03-02 20:05:00');
+        $this->scan(null, ['tracking_number' => $this->ups(1)]);
+        $this->scan(null, ['tracking_number' => $this->ups(2)], ['location' => 'san_diego'], $this->admin);
+        $this->finish($id)->assertJsonPath('visit.scanned', 1)->assertJsonPath('visit.left_count', 1);
+        $this->assertSame([1, null], [LabelScan::where('visit_id', $id)->count(), LabelScan::where('created_by', $this->admin->id)->value('visit_id')]);
+    }
+
+    /** "The team knows 12 are missing" on the phone and the mail go together. */
+    public function test_the_counter_gave_him_none_is_told(): void
+    {
+        foreach ([true, false] as $k => $numbers) {
+            MailboxAlert::query()->delete();
+            MailboxNotice::query()->delete();
+            $this->alertsBegan();
+            Carbon::setTestNow($numbers ? '2027-03-02 20:00:00' : '2027-03-09 20:00:00');
+            $this->notices(12, now()->subHours(3)->format('Y-m-d H:i'), $numbers);
+            $id = $this->start()->json('visit.id');
+            $this->step($id, ['counted' => 0, 'clerk_answer' => 'not_there', 'scanning' => true]);
+            $this->finish($id)->assertJsonPath('visit.result', 'left')->assertJsonPath('visit.left_count', 0);
+            $mail = Mail::sent(MailboxAlertMail::class);
+            $this->assertCount($k + 1, $mail);
+            $this->assertSame('El buzón no nos dio ninguno de los 12 paquetes avisados (' . ($numbers ? 2 : 9) . ' mar)', $mail->last()->alert['subject']);
+            $this->assertSame(['El buzón avisó de 12 paquetes y no le dieron ninguno a Mau: en el mostrador dijeron que no los tienen.'], $mail->last()->alert['lines']);
+            $this->assertStringContainsString('ninguno', $mail->last()->render());
+            $this->finish($id);
+            foreach ([1, 26, 38] as $h) $this->assertSame([], $this->alerts(MailboxVisit::find($id)->finished_at->addHours($h)->format('Y-m-d H:i:s')), "{$h} h later");
+        }
+    }
+
+    public function test_he_goes_back_and_corrects_the_number_or_has_one_more(): void
+    {
+        $id = $this->ready(12); // "Yes, I have 12", by mistake: he was scanning already
+        $this->step($id, ['counted' => 9, 'clerk_answer' => 'not_there', 'scanning' => true])->assertJsonPath('visit.counted', 12);
+        $this->step($id, ['counted' => 9, 'clerk_answer' => 'not_there', 'scanning' => true, 'recount' => true])->assertJsonPath('visit.counted', 9)->assertJsonPath('visit.clerk_answer', 'not_there');
+        $this->scans($id, 1, 9);
+        $this->finish($id, ['counted' => 10, 'clerk_answer' => 'not_there', 'recount' => true])->assertJsonPath('visit.left_count', 1);
+        $this->step($id, ['counted' => 3, 'recount' => true])->assertJsonPath('visit.counted', 10);
+    }
+
+    public function test_not_now_leaves_nothing_behind(): void
+    {
+        $this->alertsBegan();
+        $id = $this->ready(12);
+        $this->finish($id, ['cancel' => true])->assertJsonPath('visit.step', 'done')->assertJsonPath('visit.counted', null)->assertJsonPath('visit.left_count', null);
+        $this->finish($id, ['cancel' => true])->assertOk();
+        $this->actingAs($this->mau)->getJson(self::URL . '/current')->assertJsonPath('visit', null)->assertJsonPath('waiting.count', 12);
+        $this->assertSame([], $this->alerts('2027-03-02 21:00'));
+
+        // with a label in it, it is a real one; with somebody else in it, only he leaves
+        $id = $this->start()->assertCreated()->json('visit.id');
+        $luz = $this->employee('Luz Prueba');
+        $this->start($luz, ['join' => $id]);
+        $this->finish($id, ['cancel' => true])->assertJsonPath('visit.people', ['Luz Prueba'])->assertJsonPath('visit.finished_at', null);
+        $this->start($this->mau, ['join' => $id]);
+        $this->step($id, ['counted' => 3, 'scanning' => true]);
+        $this->scan($id, ['tracking_number' => $this->ups(1)]);
+        $this->finish($id, ['cancel' => true])->assertJsonPath('visit.finished_at', null)->assertJsonPath('visit.counted', 3)->assertJsonCount(2, 'visit.people');
+    }
+
+    /** One of the two taps "I can't find them" while the other phone still holds labels without a signal. */
+    public function test_two_people_and_some_left_waits_half_an_hour(): void
+    {
+        $this->alertsBegan();
+        $luz = $this->employee('Luz Prueba');
+        $id = $this->ready(5);
+        $this->start($luz, ['join' => $id]);
+        $this->receipt('2027-03-02 20:00:10', 5);
+        $this->scans($id, 1, 3);
+        $this->finish($id)->assertJsonPath('visit.left_count', 2);
+        $this->assertSame([], $this->alerts('2027-03-02 20:12:00'));
+        $this->assertCount(0, Mail::sent(MailboxAlertMail::class));
+        foreach ([4, 5] as $i) $this->scan($id, ['tracking_number' => $this->ups($i)], [], $luz)->assertCreated();
+        $this->assertSame([0, 'complete'], [MailboxVisit::find($id)->left_count, MailboxVisit::find($id)->result]);
+        $this->assertSame([], $this->alerts('2027-03-02 21:00:00'));
+
+        // nothing came: told, half an hour later
+        Carbon::setTestNow('2027-03-09 20:00:00');
+        $this->notices(3, '2027-03-09 17:00');
+        $id = $this->start()->json('visit.id');
+        $this->start($luz, ['join' => $id]);
+        $this->step($id, ['counted' => 3, 'scanning' => true]);
+        $this->scans($id, 31, 32);
+        $this->finish($id);
+        $this->assertSame([], $this->alerts('2027-03-09 20:30:00'));
+        $this->assertSame(['Falta 1 paquete de la recolección del 9 mar'], $this->alerts('2027-03-09 20:31:00'));
+    }
+
+    public function test_a_choice_taken_back_is_not_remembered(): void
+    {
+        [$a, $b] = [$this->customer('Karla Modelo'), $this->customer('Karla Muestrario')];
+        $id = $this->ready(3);
+        $scan = $this->scan($id, ['tracking_number' => null, 'recipient_name' => 'KARLA DEMO M'])->json('data.0.id');
+        $put = fn (array $d) => $this->actingAs($this->mau)->putJson("/employee/label-scans/{$scan}", $d)->assertOk();
+        $put(['user_id' => $a->id]);
+        $put(['user_id' => $b->id]);
+        $this->assertSame([$b->id], DB::table('label_name_aliases')->pluck('user_id')->map(fn ($x) => (int) $x)->all());
+        $put(['user_id' => null, 'needs_check' => true]); // "I don't know" after all: the team's list
+        $this->assertSame(0, DB::table('label_name_aliases')->count());
+        $row = LabelScan::find($scan);
+        $this->assertSame([null, true], [$row->user_id, (bool) $row->needs_check]);
+        $this->actingAs($this->mau)->getJson(self::URL . '/current')->assertJsonPath('visit.to_ask', []);
+        // a photo of nothing: taken again, it was no package
+        $this->deleteJson("/employee/label-scans/{$scan}")->assertOk();
+        $this->getJson(self::URL . '/current')->assertJsonPath('visit.scanned', 0);
+    }
+
     public function test_another_pickup_of_the_same_day_is_told_on_its_own(): void
     {
         $this->alertsBegan();

@@ -359,6 +359,10 @@ class AdminLabelScanController extends Controller
         if ($labelScan->needs_check && array_key_exists('needs_check', $validated) && $validated['needs_check'] === false) {
             $validated['cleared_at'] = now();
         }
+        // in a pickup he can take a tap back at once: the wrong customer must not stay remembered for that name
+        if ($labelScan->visit_id && $labelScan->match_status === 'manual' && $labelScan->user_id && array_key_exists('user_id', $validated) && (int) $validated['user_id'] !== (int) $labelScan->user_id) {
+            \App\Models\LabelNameAlias::forget($labelScan->recipient_name, (int) $labelScan->user_id);
+        }
         if ($validated) {
             $labelScan->update($validated);
         }

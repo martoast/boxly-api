@@ -60,3 +60,10 @@ chat and tapping Finalizar re-adds that chat's lines at checkout (the quote adds
 ## Review
 - App\Services\MailboxVisits only records the steps; whether a pickup adds up is still MailboxReconciler's. Nothing changes without visits.
 - Tests: tests/Feature/MailboxVisitsTest.php (SQLite and MySQL 8), 3 more in tests/Unit/MailboxReconcilerTest.php.
+
+### After the two reviews (2026-12-29)
+- [x] Labels scanned with the everyday scanner while a pickup is open are taken in when it ends (and shown live to the admin): no false "Faltan N"
+- [x] The counter gave him none of what was announced: result left, one mail
+- [x] Two people and some left: half an hour before the mail, the other phone may still hold labels
+- [x] recount=1 (he corrects the number), cancel=1 (started by mistake); a customer taken back is not remembered for that name
+- Open, for Alex: "9 of 12, they don't have them" mails only when the notices carry numbers (a pickup that is amber never mails).
