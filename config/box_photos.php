@@ -14,7 +14,7 @@ return [
      * start_date (YYYY-MM-DD, Tijuana): boxes that shipped before this day are never listed as "without photos". Empty: the day of the
      * first photo ever saved, so the list never fills up with boxes from before the feature existed.
      */
-    'start_date' => env('BOX_PHOTOS_START_DATE'),
+    'start_date' => env('BOX_PHOTOS_START_DATE', '2026-12-30'), // Erick starts with the full flow that day
 
     /* The files are private: the API hands out signed links that stop working after this many minutes. */
     'url_minutes' => (int) env('BOX_PHOTOS_URL_MINUTES', 30),
