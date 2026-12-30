@@ -93,9 +93,12 @@ USER root
 # Create a startup script that runs migrations before starting supervisor
 # Speed (2026-12-09): config / routes / events cached once at start instead of rebuilt on every request (falls back to no cache
 # if that ever fails, so the API still starts)
+# chown: what those commands write as root (a migration that logs creates laravel.log) must stay writable for the web workers, or every
+# request that logs answers 500 (2026-12-29)
 RUN echo '#!/bin/bash\n\
 php artisan migrate --force\n\
 php artisan optimize || php artisan optimize:clear\n\
+chown -R sail:sail storage bootstrap/cache\n\
 exec /usr/bin/supervisord' > /start.sh && chmod +x /start.sh
 
 CMD ["/start.sh"]
