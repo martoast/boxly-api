@@ -21,7 +21,7 @@ use Illuminate\Validation\Rule;
 /**
  * PO box check ("Cuadre del buzón", 2026-12-28): the packages the PO box announced and charged against the ones San Diego
  * scanned, one chapter per pickup. The rules live in App\Services\MailboxReconciler. Mounted under /admin and /employee; the
- * PO box is San Diego's, so a Tijuana employee is refused.
+ * PO box is San Diego's, so a Tijuana employee is refused (unless he oversees both).
  */
 class AdminMailboxCheckController extends Controller implements HasMiddleware
 {
@@ -29,7 +29,7 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
     {
         return [function (Request $request, \Closure $next) {
             $user = $request->user();
-            abort_if($user->isWarehouseEmployee() && $user->warehouseLocation() !== User::LOCATION_SAN_DIEGO, 403, 'The PO box check belongs to San Diego.');
+            abort_unless(in_array($user->onlyWarehouse(), [null, User::LOCATION_SAN_DIEGO], true), 403, 'The PO box check belongs to San Diego.');
 
             return $next($request);
         }];
@@ -51,12 +51,25 @@ class AdminMailboxCheckController extends Controller implements HasMiddleware
     public function show(Request $request, string $key, MailboxReconciler $check)
     {
         $data = $check->show($key) ?? abort(404, 'No such chapter.');
-        if ($request->user()->isWarehouseEmployee()) {
+        if ($request->user()->onlyWarehouse()) {
             // San Diego sees that a package got to Tijuana, not whose it is: the name is on the label's photo
             foreach ($data['rows'] as &$row) if ($row['tijuana']) $row['image_url'] = null;
         }
 
         return response()->json($data);
+    }
+
+    /**
+     * San Diego in one look, for who oversees it: `visits` going on now, `waiting` at the PO box, `missing` (each with the notice it is of) with
+     * `missing_more` that have no number, and the `last` pickups in a line each. No charges and no amounts.
+     */
+    public function overview(Request $request, MailboxReconciler $check, MailboxVisits $visits)
+    {
+        [$mine, $others] = MailboxVisits::ready() ? $visits->open($request->user()) : [null, []];
+        $visit = fn (MailboxVisit $v) => ['mine' => $v->id === $mine?->id] + array_diff_key($visits->show($v), ['paid' => 1]);
+
+        return response()->json(['enabled' => MailboxVisits::ready() && MailboxVisits::enabled($request->user()),
+            'visits' => array_map($visit, array_values(array_filter([$mine, ...$others])))] + $check->overview(array_filter([$mine?->id, ...array_column($others, 'id')])));
     }
 
     /** Every unresolved package of the last 60 days: announced and not scanned, scanned and not announced, or to confirm. */

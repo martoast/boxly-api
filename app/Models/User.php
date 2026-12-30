@@ -79,6 +79,7 @@ class User extends Authenticatable
     protected $hidden = [
         'password',
         'remember_token',
+        'sees_all_warehouses', // the app reads it from /user; no other answer changes for it
     ];
 
     /**
@@ -95,6 +96,7 @@ class User extends Authenticatable
             'form_1583_completed_at' => 'datetime',
             'terms_accepted_at' => 'datetime',
             'shopping_profile' => 'array',
+            'sees_all_warehouses' => 'boolean', // not fillable: set by hand, never from a form
             'shopper_extension_installed_at' => 'datetime',
             'shopper_extension_last_seen_at' => 'datetime',
         ];
@@ -285,6 +287,18 @@ class User extends Authenticatable
     public function warehouseLocation(): string
     {
         return $this->warehouse_location ?: self::LOCATION_SAN_DIEGO;
+    }
+
+    /** He oversees both warehouses (Alex, 2026-12-29). A mark on one warehouse employee; everybody else is kept to their own. */
+    public function seesAllWarehouses(): bool
+    {
+        return $this->isWarehouseEmployee() && (bool) $this->sees_all_warehouses;
+    }
+
+    /** The one warehouse this person is kept to. Null: nobody keeps them to one (admins, and who sees both). */
+    public function onlyWarehouse(): ?string
+    {
+        return $this->isWarehouseEmployee() && ! $this->seesAllWarehouses() ? $this->warehouseLocation() : null;
     }
 
     public function canManageWarehouse(): bool

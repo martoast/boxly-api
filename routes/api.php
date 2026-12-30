@@ -271,6 +271,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
             'role' => $user->role,
             'team' => $user->team,
             'warehouse_location' => $user->isWarehouseEmployee() ? $user->warehouseLocation() : null,
+            'sees_all_warehouses' => $user->seesAllWarehouses(),
             'email_verified_at' => $user->email_verified_at,
             'created_at' => $user->created_at,
             'is_affiliate' => $user->isAffiliate(),
@@ -770,6 +771,7 @@ Route::middleware(['auth:sanctum', 'full.token'])->group(function () {
         Route::prefix('mailbox-check')->group(function () {
             Route::get('/', [AdminMailboxCheckController::class, 'index']);
             Route::get('/flags', [AdminMailboxCheckController::class, 'flags']);
+            Route::get('/overview', [AdminMailboxCheckController::class, 'overview']); // San Diego in one look, without amounts
             Route::post('/pickups', [AdminMailboxCheckController::class, 'storePickup']);
             Route::put('/pickups/{pickup}', [AdminMailboxCheckController::class, 'updatePickup']);
             Route::delete('/pickups/{pickup}', [AdminMailboxCheckController::class, 'destroyPickup']);

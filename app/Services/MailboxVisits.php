@@ -35,12 +35,12 @@ class MailboxVisits
         return true;
     }
 
-    /** config mailbox.rails: on (everybody), admins (to look at it first), anything else is off. */
+    /** config mailbox.rails: on (everybody), admins (they and who oversees both warehouses, to look at it first), anything else is off. */
     public static function enabled(User $user): bool
     {
         $mode = strtolower((string) config('mailbox.rails'));
 
-        return in_array($mode, ['on', '1', 'true'], true) || ($mode === 'admins' && $user->isAdmin());
+        return in_array($mode, ['on', '1', 'true'], true) || ($mode === 'admins' && ($user->isAdmin() || $user->seesAllWarehouses()));
     }
 
     /** @return array{0: ?MailboxVisit, 1: MailboxVisit[]} the open visit this person is in, and everybody else's */
@@ -189,7 +189,7 @@ class MailboxVisits
     public function accepting(?int $id, User $user): ?MailboxVisit
     {
         if (! $id || ! self::ready() || ! ($v = MailboxVisit::find($id))) return null;
-        if ($user->isWarehouseEmployee() && $user->warehouseLocation() !== $v->location) return null;
+        if (! in_array($user->onlyWarehouse(), [null, $v->location], true)) return null;
 
         return $v->started_at->getTimestamp() + self::LATE_UPLOAD >= now()->getTimestamp() ? $v : null;
     }

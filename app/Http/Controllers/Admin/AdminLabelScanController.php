@@ -185,16 +185,17 @@ class AdminLabelScanController extends Controller
 
         // Where it was scanned: an employee's own warehouse; an admin says which, default Tijuana — that is where the
         // admins scan (Alex, 2026-10-31: San Diego default mislabelled a whole Tijuana session).
-        $location = $request->user()->isWarehouseEmployee()
-            ? $request->user()->warehouseLocation()
-            : (in_array($request->input('location'), User::LOCATIONS, true) ? $request->input('location') : User::LOCATION_TIJUANA);
+        // Who oversees both says which too; not said, it is his own.
+        $user = $request->user();
+        $location = $user->onlyWarehouse()
+            ?? (in_array($request->input('location'), User::LOCATIONS, true) ? $request->input('location') : ($user->isWarehouseEmployee() ? $user->warehouseLocation() : User::LOCATION_TIJUANA));
 
         $visits = new MailboxVisits();
         $asked = isset($validated['visit_id']);
         $visit = $visits->accepting($validated['visit_id'] ?? null, $request->user());
         // the PO box is San Diego's: an admin's scan of a visit is never saved as Tijuana for not saying where
         if ($visit) $location = $visit->location;
-        elseif ($asked && ! $request->user()->isWarehouseEmployee() && ! $request->input('location')) $location = User::LOCATION_SAN_DIEGO;
+        elseif ($asked && ! $user->onlyWarehouse() && ! $request->input('location')) $location = User::LOCATION_SAN_DIEGO;
         $scanKey = isset($validated['scan_key']) && MailboxVisits::ready() ? $validated['scan_key'] : null;
         $likely = []; // who else each label could be, from its match
         $respond = function (array $rows, array $more, int $status) use ($visit, $visits, $asked, &$likely) {
@@ -594,16 +595,16 @@ class AdminLabelScanController extends Controller
         return response()->json(['success' => true, 'data' => $counts]);
     }
 
-    /** The warehouse a request is about: the employee's own, or the admin's location filter (null = both). */
+    /** The warehouse a request is about: the employee's own (the one he asks for, when he oversees both), or the admin's location filter (null = both). */
     private function warehouseOf(Request $request): ?string
     {
         $user = $request->user();
-        if ($user->isWarehouseEmployee()) {
-            return $user->warehouseLocation();
+        if ($only = $user->onlyWarehouse()) {
+            return $only;
         }
         $loc = $request->input('location');
 
-        return in_array($loc, User::LOCATIONS, true) ? $loc : null;
+        return in_array($loc, User::LOCATIONS, true) ? $loc : ($user->isWarehouseEmployee() ? $user->warehouseLocation() : null);
     }
 
     private function forWarehouse(Request $request, $query)
@@ -673,8 +674,7 @@ class AdminLabelScanController extends Controller
 
     private function ensureSameWarehouse(Request $request, LabelScan $labelScan): void
     {
-        $user = $request->user();
-        if ($user->isWarehouseEmployee() && $labelScan->location !== $user->warehouseLocation()) {
+        if (! in_array($request->user()->onlyWarehouse(), [null, $labelScan->location], true)) {
             abort(404);
         }
     }

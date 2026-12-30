@@ -714,10 +714,10 @@ class MailboxReconciler
      * AT THE COUNTER: how many packages to ask for. some (count) | none | stopped: no notice for 3 PO box working days, or a pickup was paid
      * and none of it announced; then there is no number to give, he counts them. The same rule as the overview's own line.
      */
-    public function waiting(): array
+    public function waiting(?array $view = null): array
     {
         $now = now()->getTimestamp();
-        $view = $this->between($now - self::FLAG_DAYS * self::DAY, $now);
+        $view ??= $this->between($now - self::FLAG_DAYS * self::DAY, $now);
         $n = $view['open']['counts']['announced'];
         $last = end($view['chapters']) ?: null;
         $notice = self::ts(DB::table('mailbox_notices')->max('received_at'));
@@ -726,6 +726,33 @@ class MailboxReconciler
 
         return ['state' => $stopped ? 'stopped' : ($n ? 'some' : 'none'), 'count' => $stopped || ! $n ? null : $n,
             'numbers' => $stopped ? [] : array_values(array_filter(array_map(fn ($r) => $r['status'] === 'duplicate_notice' ? null : $r['tracking'], $view['open']['rows'])))];
+    }
+
+    /**
+     * In one look (one read): what waits, what is missing and how the last pickups went. $going: visits still open, whose pickup has no result yet.
+     * A package missing without a number is only counted (`missing_more`): charged and not here, or counted by hand and not found, before the receipt says it.
+     */
+    public function overview(array $going = [], int $last = 4): array
+    {
+        $now = now()->getTimestamp();
+        $view = $this->between($now - self::FLAG_DAYS * self::DAY, $now);
+        $waiting = $this->waiting($view);
+        $missing = array_values(array_filter($this->flagged($view), fn ($r) => $r['status'] === 'missing'));
+        $more = 0;
+        $lines = [];
+        foreach (array_reverse($view['chapters']) as $c) {
+            if (array_intersect($going, array_column($c['visits'], 'id'))) continue;
+            $n = $c['counts'];
+            $done = $c['level'] !== 'pending' || $c['state'] === 'closed';
+            // by numbers when there are any; else what was charged; else what he could not find
+            $lost = ! $done ? 0 : max($n['missing'], $n['charged_gap'], $n['charged'] === null && $c['mode'] === 'counts' ? array_sum(array_column($c['visits'], 'left_count')) : 0);
+            $more += $lost - ($done ? $n['missing'] : 0);
+            if (count($lines) < $last) $lines[] = ['key' => $c['key'], 'at' => $c['last_scan_at'] ?? $c['to'], 'by' => $c['scanned_by'], 'scanned' => $n['scanned'], 'missing' => $lost, 'done' => $done];
+        }
+
+        return ['waiting' => ['state' => $waiting['state'], 'count' => $waiting['count']],
+            'missing' => array_map(fn ($r) => ['notice_id' => $r['notice']['id'], 'tracking' => $r['tracking'], 'carrier' => $r['carrier'], 'announced_at' => $r['notice']['received_at']], $missing),
+            'missing_more' => $more, 'last' => $lines];
     }
 
     /** The chapters of the last days, oldest first, each with its rows (App\Services\MailboxAlerts). */
