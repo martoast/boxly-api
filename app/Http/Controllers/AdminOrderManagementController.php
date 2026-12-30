@@ -227,6 +227,8 @@ class AdminOrderManagementController extends Controller
 
             // Handle boxes if provided (can be array of boxes or empty string to clear all)
             if ($request->has('boxes')) {
+                $photos = app(\App\Services\BoxPhotos::class);
+                $boxesBefore = $photos->boxesLocked($order);
                 $boxes = $request->input('boxes');
                 $giaFiles = $request->file('boxes', []);
 
@@ -265,6 +267,7 @@ class AdminOrderManagementController extends Controller
                     $updateData['stripe_price_id'] = null;
                     $updateData['stripe_product_id'] = null;
                 }
+                $photos->rearrange($order, $boxesBefore, $order->boxes()->exists() ? 'edited' : 'cleared'); // the photos of each box stay with it
             }
 
             // Update the order with processed data

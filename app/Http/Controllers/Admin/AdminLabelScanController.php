@@ -447,6 +447,8 @@ class AdminLabelScanController extends Controller
     {
         $rows = \Illuminate\Support\Facades\DB::table('users')->where('role', User::ROLE_CUSTOMER)->whereNotNull('name')->where('name', '!=', '')
             ->orderBy('name')->orderBy('id')->get(['id', 'name', 'municipio', 'estado']);
+        // a pickup begins: after a new customer the matching index is built once more (2 to 3 s), now and not while he holds the first unsure label
+        \Illuminate\Support\defer(fn () => rescue(fn () => \App\Services\CustomerFinder::shared()));
 
         return response()->json(['success' => true, 'data' => $rows->map(fn ($u) => [(int) $u->id, trim($u->name), $u->municipio ?: $u->estado])],
             200, ['Cache-Control' => 'no-store, private'], JSON_UNESCAPED_UNICODE);

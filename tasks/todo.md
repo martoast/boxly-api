@@ -66,4 +66,5 @@ chat and tapping Finalizar re-adds that chat's lines at checkout (the quote adds
 - [x] The counter gave him none of what was announced: result left, one mail
 - [x] Two people and some left: half an hour before the mail, the other phone may still hold labels
 - [x] recount=1 (he corrects the number), cancel=1 (started by mistake); a customer taken back is not remembered for that name
+- [x] Merged with main of 2026-12-29 (clean start, reader route, reader alarm, box photos): a pickup before the clean start tells nobody; the customer index is built when a pickup begins, not on the first unsure label (2.8 s → 0.35 s)
 - Open, for Alex: "9 of 12, they don't have them" mails only when the notices carry numbers (a pickup that is amber never mails).

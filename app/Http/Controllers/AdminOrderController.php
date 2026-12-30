@@ -303,6 +303,8 @@ class AdminOrderController extends Controller
         DB::transaction(function () use ($request, $order, &$deleted) {
             // a cancelled bill frees its box-prep idempotency key: billing again (fixed) must run for real, not replay the voided result
             \App\Models\BoxPrepBill::where('order_id', $order->id)->delete();
+            $photos = app(\App\Services\BoxPhotos::class);
+            $before = $photos->boxesLocked($order);
             foreach ($order->boxes as $box) {
                 if ($box->gia_path) { $box->deleteGia(); }
                 $box->delete();
@@ -312,6 +314,7 @@ class AdminOrderController extends Controller
                 $deleted = true;
                 return;
             }
+            $photos->rearrange($order, $before, 'cleared'); // they find their boxes again when it is billed again
             $order->forceFill([
                 'stripe_invoice_id' => null,
                 'payment_link' => null,
@@ -988,6 +991,9 @@ class AdminOrderController extends Controller
                 if ($sourceOrder->hasArrivalImage()) {
                     $sourceOrder->deleteArrivalImage();
                 }
+
+                // Its box photos go along (before its boxes are deleted)
+                app(\App\Services\BoxPhotos::class)->merge($sourceOrder, $targetOrder);
 
                 // Delete boxes associated with source order
                 $sourceOrder->boxes()->delete();

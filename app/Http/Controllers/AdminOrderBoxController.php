@@ -129,7 +129,12 @@ class AdminOrderBoxController extends Controller
 
         // only() would silently drop an absent key, which is what we want:
         // omitting shipping_cost leaves whatever was recorded before.
-        $box->update($request->only(['length', 'width', 'height', 'weight', 'shipping_cost']));
+        \Illuminate\Support\Facades\DB::transaction(function () use ($request, $box) {
+            $photos = app(\App\Services\BoxPhotos::class);
+            $before = $box->order ? $photos->boxesLocked($box->order) : null;
+            $box->update($request->only(['length', 'width', 'height', 'weight', 'shipping_cost']));
+            if ($before) $photos->rearrange($box->order, $before, 'edited');
+        });
 
         return response()->json([
             'success' => true,

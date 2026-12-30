@@ -17,6 +17,12 @@ return [
     'near_matches' => (bool) env('MAILBOX_NEAR_MATCHES', false),
 
     /*
+     * start_at: pickups that closed before this moment are hidden everywhere (screens, counts, alerts); the data stays. Midnight of
+     * 2026-12-29 in San Diego. Empty: the whole history shows again.
+     */
+    'start_at' => env('MAILBOX_START_AT', '2026-12-29T08:00:00Z'),
+
+    /*
      * alert_email: who is told when a pickup does not add up or the PO box goes quiet (boxly:mailbox-alerts). Alex and Erick both read
      * this one. Empty: nobody, the command does nothing.
      */

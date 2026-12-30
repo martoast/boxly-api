@@ -482,6 +482,17 @@ class MailboxVisitsTest extends LiveShoppingTestCase
         $this->assertSame([], $this->alerts('2027-03-04 10:00'));
     }
 
+    public function test_a_pickup_before_the_clean_start_tells_nobody(): void
+    {
+        $this->alertsBegan();
+        config(['mailbox.start_at' => '2027-03-05T08:00:00Z']);
+        $this->finish($this->ready(4, 3, 'not_there'));
+        $this->assertSame([], $this->alerts('2027-03-02 21:00'));
+        $this->assertCount(0, Mail::sent(MailboxAlertMail::class));
+        config(['mailbox.start_at' => '2027-03-02T08:00:00Z']);
+        $this->assertSame(['Faltan 3 paquetes de la recolección del 2 mar'], $this->alerts('2027-03-02 21:10'));
+    }
+
     /** While the pickup was open its labels were scanned with the everyday scanner (they carry no visit): nothing is missing. */
     public function test_scanned_with_the_everyday_scanner_is_not_missing(): void
     {
