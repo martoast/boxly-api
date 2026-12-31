@@ -58,7 +58,8 @@ class CampaignNeverBoughtTest extends LiveShoppingTestCase
         $this->person('out')->forceFill(['marketing_opt_out_at' => now()])->saveQuietly();
 
         $c = $this->campaign();
-        $this->actingAs(User::find($c->created_by))->postJson("/admin/campaigns/{$c->id}/start")->assertOk();
+        $this->actingAs(User::find($c->created_by))->getJson("/admin/campaigns/{$c->id}/preview-recipients")->assertOk()->assertJsonPath('data.total', 4);
+        $this->postJson("/admin/campaigns/{$c->id}/start")->assertOk();
         $this->assertEqualsCanonicalizing(['nothing', 'empty', 'cancelled', 'asked'], CampaignRecipient::pluck('email')->map(fn ($e) => strtok($e, '@'))->all());
     }
 

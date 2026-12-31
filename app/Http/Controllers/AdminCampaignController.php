@@ -357,8 +357,8 @@ class AdminCampaignController extends Controller
                 // came in and never bought (Alex 2026-12-31): nothing paid, and nothing going on either. An order they opened and left counts as none
                 $query->whereDoesntHave('orders', fn ($o) => $o->whereNotNull('paid_at')->orWhereNotNull('deposit_paid_at')
                         ->orWhereNotIn('status', [Order::STATUS_COLLECTING, Order::STATUS_CANCELLED])->orWhereHas('items', fn ($i) => $i->where('arrived', true)))
-                    ->whereNotIn('id', PurchaseRequest::whereNotNull('user_id')->where(fn ($p) => $p->whereNotNull('paid_at')->orWhereNotNull('deposit_paid_at')->orWhereIn('status', ['paid', 'purchased']))->select('user_id'))
-                    ->whereNotIn('id', LabelScan::whereNotNull('user_id')->select('user_id')); // a package of theirs is here
+                    ->whereNotIn('users.id', PurchaseRequest::whereNotNull('user_id')->where(fn ($p) => $p->whereNotNull('paid_at')->orWhereNotNull('deposit_paid_at')->orWhereIn('status', ['paid', 'purchased']))->select('user_id'))
+                    ->whereNotIn('users.id', LabelScan::whereNotNull('user_id')->select('user_id')); // a package of theirs is here
                 break;
             case EmailCampaign::AUDIENCE_ACTIVE_ORDERS:
                 $query->has('activeOrders');
