@@ -15,7 +15,7 @@ class ScheduledCampaignsTest extends LiveShoppingTestCase
     protected function setUp(): void
     {
         parent::setUp();
-        foreach (['database/migrations/2026_03_03_000000_create_email_campaigns_tables.php', 'database/migrations/2026_11_17_000000_add_scheduled_at_to_email_campaigns.php'] as $path) {
+        foreach (['database/migrations/2026_03_03_000000_create_email_campaigns_tables.php', 'database/migrations/2026_11_17_000000_add_scheduled_at_to_email_campaigns.php', 'database/migrations/2026_12_31_000000_add_marketing_opt_out_at_to_users.php'] as $path) {
             $this->artisan('migrate', ['--path' => $path, '--force' => true]);
         }
         Queue::fake();

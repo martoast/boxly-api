@@ -3,6 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Models\EmailCampaign;
+use App\Models\PurchaseRequest;
+use App\Models\Order;
+use App\Models\LabelScan;
 use App\Models\CampaignRecipient;
 use App\Models\User;
 use App\Jobs\ProcessCampaignBatchJob;
@@ -344,14 +347,18 @@ class AdminCampaignController extends Controller
 
     private function buildAudienceQuery(string $audience)
     {
-        $query = User::where('role', 'customer');
+        $query = User::where('role', 'customer')->whereNull('marketing_opt_out_at');
 
         switch ($audience) {
             case EmailCampaign::AUDIENCE_HAS_ORDERS:
                 $query->has('orders');
                 break;
             case EmailCampaign::AUDIENCE_NO_ORDERS:
-                $query->doesntHave('orders');
+                // came in and never bought (Alex 2026-12-31): nothing paid, and nothing going on either. An order they opened and left counts as none
+                $query->whereDoesntHave('orders', fn ($o) => $o->whereNotNull('paid_at')->orWhereNotNull('deposit_paid_at')
+                        ->orWhereNotIn('status', [Order::STATUS_COLLECTING, Order::STATUS_CANCELLED])->orWhereHas('items', fn ($i) => $i->where('arrived', true)))
+                    ->whereNotIn('id', PurchaseRequest::whereNotNull('user_id')->where(fn ($p) => $p->whereNotNull('paid_at')->orWhereNotNull('deposit_paid_at')->orWhereIn('status', ['paid', 'purchased']))->select('user_id'))
+                    ->whereNotIn('id', LabelScan::whereNotNull('user_id')->select('user_id')); // a package of theirs is here
                 break;
             case EmailCampaign::AUDIENCE_ACTIVE_ORDERS:
                 $query->has('activeOrders');

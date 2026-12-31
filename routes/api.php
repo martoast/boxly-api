@@ -112,6 +112,8 @@ Route::post('/track/event', [\App\Http\Controllers\SiteEventController::class, '
 // Campaign Tracking (public)
 Route::get('/campaign/pixel/{token}', [CampaignTrackingController::class, 'pixel']);
 Route::get('/campaign/click/{token}', [CampaignTrackingController::class, 'click']);
+Route::get('/campaign/unsubscribe/{token}', [CampaignTrackingController::class, 'unsubscribe']);
+Route::post('/campaign/unsubscribe/{token}', [CampaignTrackingController::class, 'unsubscribed']);
 
 // Public product extraction for the AI shopping assistant (rate-limited).
 Route::post('/products/extract', [\App\Http\Controllers\ProductExtractController::class, 'extract'])

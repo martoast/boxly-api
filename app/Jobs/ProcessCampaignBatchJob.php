@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Models\EmailCampaign;
 use App\Models\CampaignRecipient;
+use App\Models\User;
 use App\Mail\CampaignEmail;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -47,7 +48,14 @@ class ProcessCampaignBatchJob implements ShouldQueue
             return;
         }
 
+        // who said no after it began (a campaign takes a while)
+        $no = User::whereIn('id', $recipients->pluck('user_id'))->whereNotNull('marketing_opt_out_at')->pluck('id')->all();
+
         foreach ($recipients as $recipient) {
+            if (in_array($recipient->user_id, $no)) {
+                $recipient->update(['status' => CampaignRecipient::STATUS_FAILED, 'error_message' => 'unsubscribed']);
+                continue;
+            }
             try {
                 Mail::to($recipient->email)->send(new CampaignEmail($campaign, $recipient));
 

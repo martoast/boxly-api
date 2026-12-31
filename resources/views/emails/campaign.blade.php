@@ -13,5 +13,7 @@
         </div>
     @endif
 
+    <p style="font-size: 12px; color: #888;">Recibes este correo porque creaste una cuenta en Boxly. <a href="{{ $unsubscribeUrl }}" style="color: #888; text-decoration: underline;">Ya no quiero recibir estos correos</a></p>
+
     <img src="{{ $pixelUrl }}" width="1" height="1" alt="" style="display:none;" />
 @endsection

@@ -8,6 +8,7 @@ use Illuminate\Bus\Queueable;
 use Illuminate\Mail\Mailable;
 use Illuminate\Mail\Mailables\Content;
 use Illuminate\Mail\Mailables\Envelope;
+use Illuminate\Mail\Mailables\Headers;
 use Illuminate\Mail\Mailables\Address;
 use Illuminate\Queue\SerializesModels;
 
@@ -40,6 +41,17 @@ class CampaignEmail extends Mailable
         );
     }
 
+    private function unsubscribeUrl(): string
+    {
+        return config('app.url') . "/campaign/unsubscribe/{$this->recipient->tracking_token}";
+    }
+
+    /** The mail app's own "unsubscribe" button, instead of "spam". */
+    public function headers(): Headers
+    {
+        return new Headers(text: ['List-Unsubscribe' => "<{$this->unsubscribeUrl()}>", 'List-Unsubscribe-Post' => 'List-Unsubscribe=One-Click']);
+    }
+
     public function content(): Content
     {
         $appUrl = config('app.url');
@@ -52,6 +64,7 @@ class CampaignEmail extends Mailable
                     ? "{$appUrl}/campaign/click/{$this->recipient->tracking_token}"
                     : null,
                 'linkText' => $this->campaign->link_text ?? 'Learn More',
+                'unsubscribeUrl' => $this->unsubscribeUrl(),
                 'pixelUrl' => "{$appUrl}/campaign/pixel/{$this->recipient->tracking_token}",
             ],
         );
